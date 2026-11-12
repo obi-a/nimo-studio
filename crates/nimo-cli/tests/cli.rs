@@ -1,0 +1,141 @@
+use serde_json::Value;
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
+
+fn run(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nimo"))
+        .args(args)
+        .current_dir(root)
+        .env("NIMO_CONFIG_HOME", root.join("user-config"))
+        .env_remove("OPENROUTER_API_KEY")
+        .output()
+        .unwrap()
+}
+fn json(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+        panic!(
+            "stdout: {} stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+#[test]
+fn scaffold_discover_validate_and_inspect() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        dir.path(),
+        &["new", "Test Film", "--template", "demo", "--git", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(json(&out)["schema"], "nimo-cli-result/0.1");
+    let project = dir.path().join("test-film");
+    let nested = project.join("scenes/SC001-a-light-across-the-harbor");
+    for args in [
+        vec!["project", "validate", "--strict", "--json"],
+        vec!["project", "info", "--json"],
+        vec!["scene", "list", "--json"],
+        vec!["scene", "show", "SC001", "--json"],
+        vec!["character", "list", "--json"],
+        vec!["vehicle", "show", "skiff", "--json"],
+        vec!["location", "show", "harbor", "--json"],
+        vec!["status", "--json"],
+    ] {
+        let out = run(&nested, &args);
+        assert!(
+            out.status.success(),
+            "args={args:?} {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(json(&out)["ok"], true);
+        assert!(out.stderr.is_empty());
+    }
+    let before = std::fs::read(nested.join("scene.md")).unwrap();
+    let out = run(
+        &project,
+        &[
+            "scene",
+            "new",
+            "New Scene",
+            "--id",
+            "SC003",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert!(out.status.success());
+    assert!(!project.join("scenes/SC003-new-scene").exists());
+    assert_eq!(std::fs::read(nested.join("scene.md")).unwrap(), before);
+    assert!(!project.join(".nimo").exists());
+}
+#[test]
+fn errors_are_json_and_no_tty_does_not_generate() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, code) in [
+        (vec!["scene", "show", "SC001", "--json"], 3),
+        (vec!["unknown", "--json"], 2),
+    ] {
+        let out = run(dir.path(), &args);
+        assert_eq!(out.status.code(), Some(code));
+        let value = json(&out);
+        assert_eq!(value["ok"], false);
+        assert!(value["errors"][0]["code"].is_string());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains('\u{1b}'));
+    }
+    assert!(run(dir.path(), &[]).status.success());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+#[test]
+fn invalid_metadata_and_duplicate_ids_are_diagnosed() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        run(dir.path(), &["new", "film", "--template", "demo"])
+            .status
+            .success()
+    );
+    let project = dir.path().join("film");
+    let path = project.join("scenes/SC002-the-observatory-signal/scene.md");
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("id: SC002", "id: SC001");
+    std::fs::write(path, text).unwrap();
+    let out = run(&project, &["project", "validate", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("INVALID_SCENE_ID"));
+}
+#[test]
+fn secret_configuration_is_rejected_and_legacy_is_detected() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(
+        dir.path(),
+        &[
+            "config",
+            "set",
+            "OPENROUTER_API_KEY",
+            "never-write-this",
+            "--scope",
+            "user",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!dir.path().join("user-config").exists());
+    std::fs::write(
+        dir.path().join("studio.toml"),
+        "format_version='0.1'\nproject_id='legacy'\ntitle='Legacy'\n",
+    )
+    .unwrap();
+    let out = run(dir.path(), &["project", "validate", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(json(&out)["errors"][0]["code"], "LEGACY_PROJECT");
+    let out = run(dir.path(), &["project", "migrate", "--json"]);
+    assert!(out.status.success());
+    assert!(!dir.path().join("nimo.toml").exists());
+    assert!(!dir.path().join(".nimo").exists());
+}

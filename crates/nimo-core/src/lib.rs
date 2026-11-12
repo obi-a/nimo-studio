@@ -1,0 +1,10 @@
+//! Portable project format and deterministic filesystem primitives.
+pub mod config;
+pub mod error;
+pub mod fs;
+pub mod migrate;
+pub mod project;
+pub mod scaffold;
+
+pub use error::{Error, Result};
+pub use project::*;

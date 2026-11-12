@@ -1,0 +1,10 @@
+.nimo/
+.env
+.env.*
+**/generations/
+**/audio/
+**/compiled/*.mp4
+/media/
+/exports/
+*.tmp
+*.part

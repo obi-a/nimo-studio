@@ -1,0 +1,43 @@
+[workspace]
+members = ["crates/nimo-cli", "crates/nimo-core", "crates/nimo-assets", "crates/nimo-media", "crates/nimo-provider", "crates/nimo-production", "crates/nimo-agent"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+nimo-core = { path = "crates/nimo-core" }
+nimo-assets = { path = "crates/nimo-assets" }
+nimo-media = { path = "crates/nimo-media" }
+nimo-provider = { path = "crates/nimo-provider" }
+nimo-production = { path = "crates/nimo-production" }
+nimo-agent = { path = "crates/nimo-agent" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = "2.1"
+toml = "0.9"
+toml_edit = "0.23"
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+async-trait = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+hex = "0.4"
+tempfile = "3"
+fs2 = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+base64 = "0.22"
+url = "2"
+directories = "6"
+wiremock = "0.6"
+zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = "thin"
+strip = true

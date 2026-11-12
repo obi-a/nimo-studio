@@ -1,0 +1,1 @@
+//! nimo-assets services.

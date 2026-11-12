@@ -1,0 +1,28 @@
+[package]
+name = "nimo-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nimo"
+path = "src/main.rs"
+
+[dependencies]
+nimo-core.workspace = true
+nimo-assets.workspace = true
+nimo-media.workspace = true
+nimo-provider.workspace = true
+nimo-production.workspace = true
+nimo-agent.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

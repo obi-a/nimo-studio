@@ -1,0 +1,324 @@
+use clap::{CommandFactory, Parser, Subcommand};
+use nimo_core::{Error, Project, Result};
+use serde_json::{Value, json};
+use std::{path::PathBuf, process::ExitCode};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "nimo",
+    version,
+    about = "Nimo Studio — Markdown-first filmmaking"
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    project: Option<PathBuf>,
+    #[arg(long, global = true)]
+    json: bool,
+    #[arg(long, global = true)]
+    quiet: bool,
+    #[arg(short='v',long,global=true,action=clap::ArgAction::Count)]
+    verbose: u8,
+    #[arg(
+        long,
+        global = true,
+        help = "Skip safe local confirmations; never authorizes spending or canon changes"
+    )]
+    yes: bool,
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Create an independent film project without API calls.
+    New {
+        name: String,
+        #[arg(long,default_value="empty",value_parser=["empty","demo"])]
+        template: String,
+        #[arg(long)]
+        git: bool,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    #[command(subcommand)]
+    Project(ProjectCommand),
+    /// Inspect local project production metadata.
+    Status,
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    #[command(subcommand)]
+    Scene(SceneCommand),
+    #[command(subcommand)]
+    Shot(InspectCommand),
+    #[command(subcommand)]
+    Character(InspectCommand),
+    #[command(subcommand)]
+    Vehicle(InspectCommand),
+    #[command(subcommand)]
+    Location(InspectCommand),
+    /// Generate shell completions.
+    Completions { shell: clap_complete::Shell },
+}
+#[derive(Debug, Subcommand)]
+enum ProjectCommand {
+    Validate {
+        #[arg(long)]
+        strict: bool,
+    },
+    Info,
+    Migrate {
+        #[arg(long, default_value = "studio-0.1")]
+        from: String,
+        #[arg(long)]
+        apply: bool,
+    },
+}
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    Show {
+        #[arg(long)]
+        effective: bool,
+    },
+    Set {
+        key: String,
+        value: String,
+        #[arg(long,default_value="project",value_parser=["user","project"])]
+        scope: String,
+    },
+}
+#[derive(Debug, Subcommand)]
+enum InspectCommand {
+    List,
+    Show { id: String },
+}
+#[derive(Debug, Subcommand)]
+enum SceneCommand {
+    List {
+        #[arg(long)]
+        status: Option<String>,
+    },
+    Show {
+        id: String,
+    },
+    New {
+        title: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn start(cli: &Cli) -> Result<PathBuf> {
+    cli.project
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(|| std::env::current_dir().map_err(Error::from))
+}
+fn open(cli: &Cli) -> Result<Project> {
+    Project::open(&start(cli)?)
+}
+fn info(project: &Project) -> Value {
+    let git = std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(&project.root)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    json!({"schema":project.config.schema,"id":project.config.id,"title":project.config.title,"root":project.root,"paths":project.config.paths,"scenes":project.scenes.len(),"entities":project.entities.len(),"git_repository":git})
+}
+async fn execute(cli: &Cli) -> Result<Value> {
+    match cli.command.as_ref() {
+        Some(Commands::New {
+            name,
+            template,
+            git,
+            path,
+            dry_run,
+        }) => nimo_core::scaffold::create(name, template, path.as_deref(), *git, *dry_run),
+        Some(Commands::Project(ProjectCommand::Migrate { from, apply })) => {
+            nimo_core::migrate::migrate(&start(cli)?, from, *apply)
+        }
+        Some(Commands::Project(ProjectCommand::Info)) => Ok(info(&open(cli)?)),
+        Some(Commands::Project(ProjectCommand::Validate { strict })) => {
+            let p = open(cli)?;
+            let valid = !p
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == "ERROR" || (*strict && d.severity == "WARNING"));
+            let data = json!({"valid":valid,"diagnostics":p.diagnostics});
+            if valid {
+                Ok(data)
+            } else {
+                Err(Error::new(2, "VALIDATION_FAILED", "Project validation failed").context(data))
+            }
+        }
+        Some(Commands::Config(ConfigCommand::Show { .. })) => {
+            let p = match open(cli) {
+                Ok(p) => Some(p),
+                Err(e) if e.code == "PROJECT_NOT_FOUND" => None,
+                Err(e) => return Err(e),
+            };
+            nimo_core::config::effective(p.as_ref())
+        }
+        Some(Commands::Config(ConfigCommand::Set { key, value, scope })) => {
+            let p = if scope == "project" {
+                Some(open(cli)?)
+            } else {
+                None
+            };
+            nimo_core::config::set(p.as_ref(), scope, key, value)
+        }
+        Some(Commands::Status) => {
+            let p = open(cli)?;
+            Ok(
+                json!({"project":info(&p),"scenes":p.scenes.iter().map(|s|json!({"id":s.document.metadata.id,"status":s.document.metadata.status,"shots":s.shots.len()})).collect::<Vec<_>>(),"diagnostics":p.diagnostics}),
+            )
+        }
+        Some(Commands::Scene(command)) => {
+            let p = open(cli)?;
+            match command {
+                SceneCommand::List { status } => Ok(json!(
+                    p.scenes
+                        .iter()
+                        .filter(|s| status
+                            .as_ref()
+                            .is_none_or(|x| *x == s.document.metadata.status))
+                        .map(|s| &s.document.metadata)
+                        .collect::<Vec<_>>()
+                )),
+                SceneCommand::Show { id } => Ok(serde_json::to_value(p.scene(id)?)?),
+                SceneCommand::New { title, id, dry_run } => {
+                    nimo_core::scaffold::new_scene(&p, title, id.as_deref(), *dry_run)
+                }
+            }
+        }
+        Some(Commands::Shot(command)) => {
+            let p = open(cli)?;
+            match command {
+                InspectCommand::List => Ok(json!(
+                    p.scenes
+                        .iter()
+                        .flat_map(|s| s.shots.iter().map(|shot| &shot.metadata))
+                        .collect::<Vec<_>>()
+                )),
+                InspectCommand::Show { id } => Ok(serde_json::to_value(p.shot(id)?.1)?),
+            }
+        }
+        Some(Commands::Character(command)) => inspect(&open(cli)?, "character", command),
+        Some(Commands::Vehicle(command)) => inspect(&open(cli)?, "vehicle", command),
+        Some(Commands::Location(command)) => inspect(&open(cli)?, "location", command),
+        Some(Commands::Completions { shell }) => {
+            clap_complete::generate(*shell, &mut Cli::command(), "nimo", &mut std::io::stdout());
+            Ok(Value::Null)
+        }
+        None => {
+            Cli::command().print_help().map_err(Error::from)?;
+            Ok(Value::Null)
+        }
+    }
+}
+fn inspect(project: &Project, kind: &str, command: &InspectCommand) -> Result<Value> {
+    match command {
+        InspectCommand::List => Ok(json!(
+            project
+                .entities
+                .iter()
+                .filter(|e| e.kind == kind)
+                .collect::<Vec<_>>()
+        )),
+        InspectCommand::Show { id } => {
+            let e = project.entity(id)?;
+            if e.kind != kind {
+                return Err(Error::new(
+                    3,
+                    "ENTITY_NOT_FOUND",
+                    format!("No {kind} named {id}"),
+                ));
+            }
+            Ok(serde_json::to_value(e)?)
+        }
+    }
+}
+fn output(json_mode: bool, result: Result<Value>) -> ExitCode {
+    match result {
+        Ok(data) => {
+            if json_mode {
+                println!(
+                    "{}",
+                    json!({"schema":"nimo-cli-result/0.1","ok":true,"data":data,"errors":[]})
+                );
+            } else if !data.is_null() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&data).unwrap_or_default()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            if json_mode {
+                println!(
+                    "{}",
+                    json!({"schema":"nimo-cli-result/0.1","ok":false,"data":error.context,"errors":[error]})
+                );
+            } else {
+                eprintln!("{error}");
+                if error.context != json!({}) {
+                    eprintln!(
+                        "{}",
+                        serde_json::to_string_pretty(&error.context).unwrap_or_default()
+                    );
+                }
+                if let Some(command) = &error.suggested_command {
+                    eprintln!("Try: {command}");
+                }
+            }
+            ExitCode::from(error.exit.clamp(1, 255) as u8)
+        }
+    }
+}
+#[tokio::main]
+async fn main() -> ExitCode {
+    let json_mode = std::env::args_os().any(|arg| arg == "--json");
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            if error.exit_code() == 0 {
+                let _ = error.print();
+                return ExitCode::SUCCESS;
+            }
+            if json_mode {
+                return output(true, Err(Error::new(2, "CLI_USAGE", error.to_string())));
+            }
+            let _ = error.print();
+            return ExitCode::from(2);
+        }
+    };
+    output(cli.json, execute(&cli).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn help_version_and_global_flags() {
+        assert_eq!(
+            Cli::try_parse_from(["nimo", "--help"])
+                .unwrap_err()
+                .exit_code(),
+            0
+        );
+        assert_eq!(
+            Cli::try_parse_from(["nimo", "--version"])
+                .unwrap_err()
+                .exit_code(),
+            0
+        );
+        assert!(
+            Cli::try_parse_from(["nimo", "scene", "list", "--json"])
+                .unwrap()
+                .json
+        );
+    }
+}
