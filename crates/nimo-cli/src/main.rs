@@ -50,7 +50,7 @@ enum Commands {
     #[command(subcommand)]
     Scene(SceneCommand),
     #[command(subcommand)]
-    Shot(InspectCommand),
+    Shot(ShotCommand),
     #[command(subcommand)]
     Character(InspectCommand),
     #[command(subcommand)]
@@ -61,8 +61,15 @@ enum Commands {
     Refs(RefsCommand),
     #[command(subcommand)]
     Voice(VoiceCommand),
+    Doctor,
+    #[command(subcommand)]
+    Demo(DemoCommand),
+    #[command(subcommand)]
+    Take(TakeCommand),
     /// Generate shell completions.
-    Completions { shell: clap_complete::Shell },
+    Completions {
+        shell: clap_complete::Shell,
+    },
 }
 #[derive(Debug, Subcommand)]
 enum ProjectCommand {
@@ -98,6 +105,15 @@ enum InspectCommand {
 }
 #[derive(Debug, Subcommand)]
 enum SceneCommand {
+    Render {
+        id: String,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        allow_partial: bool,
+        #[arg(long)]
+        open: bool,
+    },
     Preflight {
         id: String,
         #[arg(long)]
@@ -116,6 +132,31 @@ enum SceneCommand {
         id: Option<String>,
         #[arg(long)]
         dry_run: bool,
+    },
+}
+#[derive(Debug, Subcommand)]
+enum ShotCommand {
+    List { scene_id: String },
+    Show { id: String },
+}
+#[derive(Debug, Subcommand)]
+enum DemoCommand {
+    Render {
+        scene_id: String,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+}
+#[derive(Debug, Subcommand)]
+enum TakeCommand {
+    List {
+        shot_id: String,
+    },
+    Select {
+        shot_id: String,
+        take_id: String,
+        #[arg(long)]
+        confirm: bool,
     },
 }
 
@@ -190,6 +231,45 @@ fn info(project: &Project) -> Value {
 }
 async fn execute(cli: &Cli) -> Result<Value> {
     match cli.command.as_ref() {
+        Some(Commands::Doctor) => Ok(nimo_media::doctor(&nimo_media::Ffmpeg::default())),
+        Some(Commands::Demo(DemoCommand::Render { scene_id, output })) => {
+            render_output(nimo_media::demo(
+                &nimo_media::Ffmpeg::default(),
+                &open(cli)?,
+                scene_id,
+                output.clone(),
+            )?)
+        }
+        Some(Commands::Take(command)) => {
+            let p = open(cli)?;
+            match command {
+                TakeCommand::List { shot_id } => {
+                    let (scene, _) = p.shot(shot_id)?;
+                    Ok(json!(
+                        nimo_core::media::takes(&p, scene)?
+                            .into_iter()
+                            .filter(|t| t.shot_id == *shot_id)
+                            .collect::<Vec<_>>()
+                    ))
+                }
+                TakeCommand::Select {
+                    shot_id,
+                    take_id,
+                    confirm,
+                } => {
+                    if !confirm {
+                        return Err(Error::new(
+                            7,
+                            "DIRECTOR_APPROVAL_REQUIRED",
+                            "Take selection requires --confirm; --yes cannot approve canon",
+                        ));
+                    }
+                    Ok(serde_json::to_value(nimo_core::media::select(
+                        &p, shot_id, take_id, "approved",
+                    )?)?)
+                }
+            }
+        }
         Some(Commands::Refs(command)) => {
             let p = open(cli)?;
             match command {
@@ -305,6 +385,37 @@ async fn execute(cli: &Cli) -> Result<Value> {
         Some(Commands::Scene(command)) => {
             let p = open(cli)?;
             match command {
+                SceneCommand::Render {
+                    id,
+                    output,
+                    allow_partial,
+                    open: open_video,
+                } => {
+                    let report = nimo_media::render(
+                        &nimo_media::Ffmpeg::default(),
+                        &p,
+                        id,
+                        &nimo_media::RenderOptions {
+                            output: output.clone(),
+                            allow_partial: *allow_partial,
+                        },
+                    )?;
+                    if *open_video {
+                        let path = p.root.join(&report.path);
+                        let program = if cfg!(target_os = "macos") {
+                            "open"
+                        } else if cfg!(windows) {
+                            "explorer.exe"
+                        } else {
+                            "xdg-open"
+                        };
+                        std::process::Command::new(program)
+                            .arg(path)
+                            .spawn()
+                            .map_err(|e| Error::new(8, "OPEN_FAILED", e.to_string()))?;
+                    }
+                    render_output(report)
+                }
                 SceneCommand::Preflight { id, .. } => {
                     preflight_output(nimo_assets::preflight(&p, id)?)
                 }
@@ -326,13 +437,14 @@ async fn execute(cli: &Cli) -> Result<Value> {
         Some(Commands::Shot(command)) => {
             let p = open(cli)?;
             match command {
-                InspectCommand::List => Ok(json!(
-                    p.scenes
+                ShotCommand::List { scene_id } => Ok(json!(
+                    p.scene(scene_id)?
+                        .shots
                         .iter()
-                        .flat_map(|s| s.shots.iter().map(|shot| &shot.metadata))
+                        .map(|shot| &shot.metadata)
                         .collect::<Vec<_>>()
                 )),
-                InspectCommand::Show { id } => Ok(serde_json::to_value(p.shot(id)?.1)?),
+                ShotCommand::Show { id } => Ok(serde_json::to_value(p.shot(id)?.1)?),
             }
         }
         Some(Commands::Character(command)) => inspect(&open(cli)?, "character", command),
@@ -360,6 +472,19 @@ fn preflight_output(report: nimo_assets::Preflight) -> Result<Value> {
         )
         .context(data)
         .suggest("nimo refs show SC001"))
+    }
+}
+fn render_output(report: nimo_media::RenderReport) -> Result<Value> {
+    let data = serde_json::to_value(&report)?;
+    if report.partial {
+        Err(Error::new(
+            9,
+            "PARTIAL_RENDER",
+            "A partial review cut exists; inspect missing-shot and dialogue warnings",
+        )
+        .context(data))
+    } else {
+        Ok(data)
     }
 }
 fn inspect(project: &Project, kind: &str, command: &InspectCommand) -> Result<Value> {
