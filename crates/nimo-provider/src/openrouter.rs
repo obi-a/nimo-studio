@@ -29,9 +29,16 @@ impl OpenRouter {
                 ));
             }
         } else if url.scheme() != "https"
-            || url.host_str() != Some("openrouter.ai")
             || url.path() != "/api/v1/"
-            || url.port_or_known_default() != Some(443)
+            || !((url.host_str() == Some("openrouter.ai")
+                && url.port_or_known_default() == Some(443))
+                || std::env::var("NIMO_TRUSTED_OPENROUTER_ORIGINS")
+                    .ok()
+                    .is_some_and(|origins| {
+                        origins
+                            .split(',')
+                            .any(|origin| origin.trim() == url.origin().ascii_serialization())
+                    }))
         {
             return Err(Error::new(
                 2,
@@ -172,6 +179,88 @@ async fn bounded(mut response: Response, max: usize) -> Result<Vec<u8>> {
 }
 #[async_trait]
 impl ModelProvider for OpenRouter {
+    async fn bounded_model(&self, model: &ModelCaps) -> Result<ModelCaps> {
+        if self.mock || model.kind == ModelKind::Video {
+            return Ok(model.clone());
+        }
+        if model.kind != ModelKind::Text {
+            return Err(Error::new(
+                6,
+                "PRICING_BOUND_UNVERIFIED",
+                "This modality needs verified endpoint billing units before paid use",
+            ));
+        }
+        let parts = model.id.split('/').collect::<Vec<_>>();
+        if parts.len() != 2 {
+            return Err(Error::new(
+                4,
+                "MODEL_ID_UNSUPPORTED",
+                "Expected owner/model slug",
+            ));
+        }
+        let value = self
+            .json(
+                Method::GET,
+                &["models", parts[0], parts[1], "endpoints"],
+                None,
+                false,
+            )
+            .await?;
+        let endpoints = value
+            .pointer("/data/endpoints")
+            .and_then(Value::as_array)
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    6,
+                    "PRICING_BOUND_UNVERIFIED",
+                    "No endpoint prices available",
+                )
+            })?;
+        let mut maximum = std::collections::BTreeMap::from([
+            ("prompt", "0".to_owned()),
+            ("completion", "0".to_owned()),
+            ("request", "0".to_owned()),
+        ]);
+        for endpoint in endpoints {
+            for key in ["prompt", "completion", "request"] {
+                let price = endpoint["pricing"][key]
+                    .as_str()
+                    .or_else(|| if key == "request" { Some("0") } else { None })
+                    .ok_or_else(|| {
+                        Error::new(
+                            6,
+                            "PRICING_BOUND_UNVERIFIED",
+                            "Endpoint token prices are missing",
+                        )
+                    })?;
+                if nimo_core::money::price_times(price, 1_000_000)?
+                    > nimo_core::money::price_times(&maximum[key], 1_000_000)?
+                {
+                    maximum.insert(key, price.into());
+                }
+            }
+            if let Some(price) = endpoint["pricing"]["internal_reasoning"].as_str()
+                && nimo_core::money::price_times(price, 1_000_000)?.0 > 0
+            {
+                return Err(Error::new(
+                    6,
+                    "PRICING_BOUND_UNVERIFIED",
+                    "Separate reasoning billing has no verified cap",
+                ));
+            }
+        }
+        let mut bounded = model.clone();
+        bounded.raw["pricing"] = json!(maximum);
+        bounded.raw["nimo_pricing_bound"] = json!("maximum across all discovered text endpoints");
+        Ok(bounded)
+    }
+    fn endpoint(&self) -> String {
+        format!(
+            "OpenRouter API at {}",
+            self.base.origin().ascii_serialization()
+        )
+    }
     fn name(&self) -> &str {
         "openrouter"
     }

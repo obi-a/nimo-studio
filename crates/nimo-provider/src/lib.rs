@@ -148,13 +148,20 @@ impl ModelCaps {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::new(6, "UNKNOWN_PRICING", "No text output price"))?;
         // Byte count plus a fixed tool/message framing allowance bounds ordinary text tokenization conservatively.
-        price_times(
+        let subtotal = price_times(
             prompt,
             (input_bytes as u64)
                 .checked_add(4096)
                 .ok_or_else(|| Error::new(6, "COST_OVERFLOW", "Input too large"))?,
         )?
-        .plus(price_times(completion, u64::from(max_tokens))?)
+        .plus(price_times(completion, u64::from(max_tokens))?)?;
+        subtotal.plus(price_times(
+            self.raw
+                .pointer("/pricing/request")
+                .and_then(Value::as_str)
+                .unwrap_or("0"),
+            1,
+        )?)
     }
     pub fn quote_speech(&self, characters: usize) -> Result<Usd> {
         let price=self.raw.pointer("/pricing/per_character").and_then(Value::as_str).ok_or_else(||Error::new(6,"UNKNOWN_PRICING","Speech pricing must declare verified per-character units; output-duration/token pricing requires an explicit bound"))?;
@@ -234,7 +241,20 @@ pub struct ImageResult {
 }
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
+    async fn bounded_model(&self, model: &ModelCaps) -> Result<ModelCaps> {
+        if self.fixture() {
+            return Ok(model.clone());
+        }
+        Err(Error::new(
+            6,
+            "PRICING_BOUND_UNVERIFIED",
+            "Provider must establish a conservative endpoint pricing bound",
+        ))
+    }
     fn name(&self) -> &str;
+    fn endpoint(&self) -> String {
+        self.name().into()
+    }
     fn fixture(&self) -> bool {
         false
     }

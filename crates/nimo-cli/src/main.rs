@@ -2,12 +2,15 @@ use clap::{CommandFactory, Parser, Subcommand};
 use nimo_core::{Error, Project, Result};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::ExitCode};
+mod director;
+mod workflow;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "nimo",
     version,
-    about = "Nimo Studio — Markdown-first filmmaking"
+    about = "Nimo Studio — Markdown-first filmmaking",
+    color = clap::ColorChoice::Never
 )]
 struct Cli {
     #[arg(long, global = true)]
@@ -66,6 +69,14 @@ enum Commands {
     Demo(DemoCommand),
     #[command(subcommand)]
     Take(TakeCommand),
+    #[command(subcommand)]
+    Models(ModelsCommand),
+    #[command(subcommand)]
+    Job(JobCommand),
+    #[command(subcommand)]
+    Costs(CostsCommand),
+    /// Bounded natural-language director; remote inference requires an authorized budget.
+    Agent(director::AgentArgs),
     /// Generate shell completions.
     Completions {
         shell: clap_complete::Shell,
@@ -105,6 +116,16 @@ enum InspectCommand {
 }
 #[derive(Debug, Subcommand)]
 enum SceneCommand {
+    Produce {
+        id: String,
+        #[command(flatten)]
+        options: workflow::ProduceArgs,
+    },
+    Plan {
+        id: String,
+        #[command(flatten)]
+        options: workflow::PlanArgs,
+    },
     Render {
         id: String,
         #[arg(long)]
@@ -136,8 +157,54 @@ enum SceneCommand {
 }
 #[derive(Debug, Subcommand)]
 enum ShotCommand {
-    List { scene_id: String },
-    Show { id: String },
+    Generate {
+        shot_id: String,
+        #[command(flatten)]
+        options: workflow::ProduceArgs,
+    },
+    List {
+        scene_id: String,
+    },
+    Show {
+        id: String,
+    },
+}
+#[derive(Debug, Subcommand)]
+enum JobCommand {
+    List {
+        #[arg(long)]
+        status: Option<String>,
+    },
+    Show {
+        job_id: String,
+    },
+    Resume {
+        job_id: String,
+    },
+    Cancel {
+        job_id: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+#[derive(Debug, Subcommand)]
+enum CostsCommand {
+    Show {
+        #[arg(long)]
+        scene: Option<String>,
+    },
+}
+#[derive(Debug, Subcommand)]
+enum ModelsCommand {
+    List {
+        #[arg(long,default_value="video",value_parser=["text","image","video","speech"])]
+        kind: String,
+        #[arg(long)]
+        refresh: bool,
+    },
+    Show {
+        model_id: String,
+    },
 }
 #[derive(Debug, Subcommand)]
 enum DemoCommand {
@@ -219,7 +286,9 @@ fn start(cli: &Cli) -> Result<PathBuf> {
         .unwrap_or_else(|| std::env::current_dir().map_err(Error::from))
 }
 fn open(cli: &Cli) -> Result<Project> {
-    Project::open(&start(cli)?)
+    let mut project = Project::open(&start(cli)?)?;
+    nimo_core::config::apply_effective(&mut project)?;
+    Ok(project)
 }
 fn info(project: &Project) -> Value {
     let git = std::process::Command::new("git")
@@ -227,10 +296,113 @@ fn info(project: &Project) -> Value {
         .current_dir(&project.root)
         .output()
         .is_ok_and(|o| o.status.success());
-    json!({"schema":project.config.schema,"id":project.config.id,"title":project.config.title,"root":project.root,"paths":project.config.paths,"scenes":project.scenes.len(),"entities":project.entities.len(),"git_repository":git})
+    json!({"schema":project.config.schema,"id":project.config.id,"title":project.config.title,"root":project.root,"paths":project.config.paths,"defaults":project.config.defaults,"scenes":project.scenes.len(),"entities":project.entities.len(),"git_repository":git})
+}
+fn scene_status(project: &Project, scene: &nimo_core::Scene) -> Result<Value> {
+    let selected = nimo_core::media::selections(project, scene)?;
+    let mut selections = vec![];
+    for (shot, selection) in &selected.selections {
+        let take = nimo_core::media::take(project, scene, &selection.take_id)?;
+        let path = nimo_core::fs::safe_join(&project.root, &take.path)?;
+        selections.push(json!({"shot_id":shot,"selection":selection,"media_path":take.path,"fixture":take.fixture,"local_media_available":path.is_file(),"hash_matches":path.is_file() && nimo_core::fs::hash(&path)? == take.sha256}));
+    }
+    let compiled = nimo_core::fs::safe_join(&project.root, scene.directory.join("compiled"))?;
+    let mut renders = vec![];
+    if compiled.is_dir() {
+        for entry in std::fs::read_dir(&compiled)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".manifest.json")
+            {
+                let path = scene.directory.join("compiled").join(entry.file_name());
+                nimo_core::fs::safe_join(&project.root, &path)?;
+                renders.push(path);
+            }
+        }
+        renders.sort();
+    }
+    let preflight = match nimo_assets::preflight(project, &scene.document.metadata.id) {
+        Ok(report) => serde_json::to_value(report)?,
+        Err(error) => json!({"ready":false,"error":error.code,"message":error.message}),
+    };
+    Ok(
+        json!({"id":scene.document.metadata.id,"status":scene.document.metadata.status,"shots":scene.shots.len(),"selected_takes":selections,"unselected_shots":scene.shots.iter().filter(|s|!selected.selections.contains_key(&s.metadata.id)).map(|s|&s.metadata.id).collect::<Vec<_>>(),"preflight":preflight,"render_manifests":renders}),
+    )
 }
 async fn execute(cli: &Cli) -> Result<Value> {
     match cli.command.as_ref() {
+        Some(Commands::Agent(args)) => director::agent(&open(cli)?, args, cli.json).await,
+        Some(Commands::Costs(CostsCommand::Show { scene })) => {
+            let p = open(cli)?;
+            if let Some(scene) = scene {
+                p.scene(scene)?;
+            }
+            nimo_production::costs(&p, scene.as_deref())
+        }
+        Some(Commands::Job(command)) => {
+            let p = open(cli)?;
+            match command {
+                JobCommand::List { status } => Ok(json!(
+                    nimo_production::runs(&p)?
+                        .into_iter()
+                        .flat_map(|r| r
+                            .jobs
+                            .into_iter()
+                            .map(move |j| json!({"run_id":r.run_id,"job":j})))
+                        .filter(|j| status.as_ref().is_none_or(|s| j["job"]["state"] == *s))
+                        .collect::<Vec<_>>()
+                )),
+                JobCommand::Show { job_id } => {
+                    Ok(serde_json::to_value(nimo_production::locate(&p, job_id)?)?)
+                }
+                JobCommand::Resume { job_id } => production_output(
+                    nimo_production::resume(
+                        &p,
+                        job_id,
+                        &nimo_provider::openrouter::OpenRouter::from_env()?,
+                        &nimo_media::Ffmpeg::default(),
+                    )
+                    .await?,
+                ),
+                JobCommand::Cancel { job_id, confirm } => {
+                    nimo_production::cancel(&p, job_id, *confirm)
+                }
+            }
+        }
+        Some(Commands::Models(command)) => {
+            let p = open(cli)?;
+            match command {
+                ModelsCommand::List { kind, refresh } => {
+                    let provider = nimo_provider::openrouter::OpenRouter::from_env()?;
+                    nimo_provider::catalog(&provider, &p, kind.parse()?, *refresh).await
+                }
+                ModelsCommand::Show { model_id } => {
+                    for kind in ["text", "video", "image", "speech"] {
+                        let path = nimo_core::fs::safe_join(
+                            &p.root,
+                            format!(".nimo/cache/models-{kind}.json"),
+                        )?;
+                        if path.exists() {
+                            let value: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                            if let Some(model) = value["models"]
+                                .as_array()
+                                .and_then(|m| m.iter().find(|m| m["id"] == *model_id))
+                            {
+                                return Ok(model.clone());
+                            }
+                        }
+                    }
+                    Err(Error::new(
+                        3,
+                        "MODEL_NOT_CACHED",
+                        "Refresh the corresponding model catalog first",
+                    )
+                    .suggest("nimo models list --kind video --refresh"))
+                }
+            }
+        }
         Some(Commands::Doctor) => Ok(nimo_media::doctor(&nimo_media::Ffmpeg::default())),
         Some(Commands::Demo(DemoCommand::Render { scene_id, output })) => {
             render_output(nimo_media::demo(
@@ -348,7 +520,8 @@ async fn execute(cli: &Cli) -> Result<Value> {
         }
         Some(Commands::Project(ProjectCommand::Info)) => Ok(info(&open(cli)?)),
         Some(Commands::Project(ProjectCommand::Validate { strict })) => {
-            let p = open(cli)?;
+            let mut p = open(cli)?;
+            p.diagnostics.extend(nimo_assets::validate_library(&p));
             let valid = !p
                 .diagnostics
                 .iter()
@@ -378,13 +551,32 @@ async fn execute(cli: &Cli) -> Result<Value> {
         }
         Some(Commands::Status) => {
             let p = open(cli)?;
+            let outstanding_jobs = nimo_production::runs(&p)?
+                .into_iter()
+                .flat_map(|r| {
+                    r.jobs
+                        .into_iter()
+                        .map(move |j| json!({"run_id":r.run_id,"job":j}))
+                })
+                .filter(|j| {
+                    !["completed", "failed", "qc_failed", "cancelled"]
+                        .iter()
+                        .any(|state| j["job"]["state"] == *state)
+                })
+                .collect::<Vec<_>>();
             Ok(
-                json!({"project":info(&p),"scenes":p.scenes.iter().map(|s|json!({"id":s.document.metadata.id,"status":s.document.metadata.status,"shots":s.shots.len()})).collect::<Vec<_>>(),"diagnostics":p.diagnostics}),
+                json!({"project":info(&p),"scenes":p.scenes.iter().map(|s|scene_status(&p,s)).collect::<Result<Vec<_>>>()?,"outstanding_jobs":outstanding_jobs,"costs":nimo_production::costs(&p,None)?,"diagnostics":p.diagnostics}),
             )
         }
         Some(Commands::Scene(command)) => {
             let p = open(cli)?;
             match command {
+                SceneCommand::Produce { id, options } => {
+                    production_output(workflow::produce(&p, id, options, cli.json, None).await?)
+                }
+                SceneCommand::Plan { id, options } => {
+                    workflow::plan(&p, id, options, cli.json).await
+                }
                 SceneCommand::Render {
                     id,
                     output,
@@ -416,8 +608,35 @@ async fn execute(cli: &Cli) -> Result<Value> {
                     }
                     render_output(report)
                 }
-                SceneCommand::Preflight { id, .. } => {
-                    preflight_output(nimo_assets::preflight(&p, id)?)
+                SceneCommand::Preflight { id, video_model } => {
+                    use nimo_provider::ModelProvider;
+                    let provider = nimo_provider::openrouter::OpenRouter::from_env()?;
+                    let stager = workflow::stager(&p, provider.fixture())?;
+                    let quote = nimo_production::quote(
+                        &p,
+                        id,
+                        &nimo_production::ProduceOptions {
+                            dry_run: true,
+                            video_model: video_model.clone(),
+                            ..Default::default()
+                        },
+                        &provider,
+                        stager.as_ref(),
+                        &nimo_media::Ffmpeg::default(),
+                    )
+                    .await?;
+                    let data =
+                        json!({"ready":quote.blockers.is_empty(),"paid_jobs":0,"quote":quote});
+                    if quote.blockers.is_empty() {
+                        Ok(data)
+                    } else {
+                        Err(Error::new(
+                            4,
+                            "BLOCKED_PREFLIGHT",
+                            "Resolve production prerequisites before spending",
+                        )
+                        .context(data))
+                    }
                 }
                 SceneCommand::List { status } => Ok(json!(
                     p.scenes
@@ -428,7 +647,12 @@ async fn execute(cli: &Cli) -> Result<Value> {
                         .map(|s| &s.document.metadata)
                         .collect::<Vec<_>>()
                 )),
-                SceneCommand::Show { id } => Ok(serde_json::to_value(p.scene(id)?)?),
+                SceneCommand::Show { id } => {
+                    let scene = p.scene(id)?;
+                    let mut data = serde_json::to_value(scene)?;
+                    data["production"] = scene_status(&p, scene)?;
+                    Ok(data)
+                }
                 SceneCommand::New { title, id, dry_run } => {
                     nimo_core::scaffold::new_scene(&p, title, id.as_deref(), *dry_run)
                 }
@@ -437,6 +661,19 @@ async fn execute(cli: &Cli) -> Result<Value> {
         Some(Commands::Shot(command)) => {
             let p = open(cli)?;
             match command {
+                ShotCommand::Generate { shot_id, options } => {
+                    let (scene, _) = p.shot(shot_id)?;
+                    production_output(
+                        workflow::produce(
+                            &p,
+                            &scene.document.metadata.id,
+                            options,
+                            cli.json,
+                            Some(shot_id.clone()),
+                        )
+                        .await?,
+                    )
+                }
                 ShotCommand::List { scene_id } => Ok(json!(
                     p.scene(scene_id)?
                         .shots
@@ -451,13 +688,53 @@ async fn execute(cli: &Cli) -> Result<Value> {
         Some(Commands::Vehicle(command)) => inspect(&open(cli)?, "vehicle", command),
         Some(Commands::Location(command)) => inspect(&open(cli)?, "location", command),
         Some(Commands::Completions { shell }) => {
-            clap_complete::generate(*shell, &mut Cli::command(), "nimo", &mut std::io::stdout());
-            Ok(Value::Null)
+            if cli.json {
+                let mut buffer = Vec::new();
+                clap_complete::generate(*shell, &mut Cli::command(), "nimo", &mut buffer);
+                Ok(json!({"shell":shell.to_string(),"script":String::from_utf8_lossy(&buffer)}))
+            } else {
+                clap_complete::generate(
+                    *shell,
+                    &mut Cli::command(),
+                    "nimo",
+                    &mut std::io::stdout(),
+                );
+                Ok(Value::Null)
+            }
         }
         None => {
+            use std::io::IsTerminal;
+            if cli.json {
+                return Err(Error::new(
+                    2,
+                    "COMMAND_REQUIRED",
+                    "Supply a command in JSON mode",
+                ));
+            }
+            if std::io::stdin().is_terminal() {
+                match open(cli) {
+                    Ok(p) => {
+                        return director::agent(&p, &director::AgentArgs::default(), false).await;
+                    }
+                    Err(e) if e.code == "PROJECT_NOT_FOUND" => {}
+                    Err(e) => return Err(e),
+                }
+            }
             Cli::command().print_help().map_err(Error::from)?;
             Ok(Value::Null)
         }
+    }
+}
+fn production_output(value: Value) -> Result<Value> {
+    if value["state"] == "partial" {
+        Err(Error::new(
+            9,
+            "PARTIAL_PRODUCTION",
+            "Production is partial; inspect the run report",
+        )
+        .context(value))
+    } else {
+        Ok(value)
     }
 }
 fn preflight_output(report: nimo_assets::Preflight) -> Result<Value> {
@@ -488,13 +765,28 @@ fn render_output(report: nimo_media::RenderReport) -> Result<Value> {
     }
 }
 fn inspect(project: &Project, kind: &str, command: &InspectCommand) -> Result<Value> {
+    let details = |entity: &nimo_core::Entity| -> Result<Value> {
+        let id = &entity.document.metadata.id;
+        let mut data = serde_json::to_value(entity)?;
+        data["references"] = serde_json::to_value(nimo_assets::manifest(project, id)?)?;
+        if kind == "character" {
+            data["voice"] = match nimo_assets::voice(project, id) {
+                Ok(voice) => serde_json::to_value(voice)?,
+                Err(error) => {
+                    json!({"status":"unavailable","code":error.code,"message":error.message})
+                }
+            };
+        }
+        Ok(data)
+    };
     match command {
         InspectCommand::List => Ok(json!(
             project
                 .entities
                 .iter()
                 .filter(|e| e.kind == kind)
-                .collect::<Vec<_>>()
+                .map(details)
+                .collect::<Result<Vec<_>>>()?
         )),
         InspectCommand::Show { id } => {
             let e = project.entity(id)?;
@@ -505,7 +797,7 @@ fn inspect(project: &Project, kind: &str, command: &InspectCommand) -> Result<Va
                     format!("No {kind} named {id}"),
                 ));
             }
-            Ok(serde_json::to_value(e)?)
+            details(e)
         }
     }
 }
@@ -553,6 +845,9 @@ async fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
+            if error.exit_code() == 0 && json_mode {
+                return output(true, Ok(json!({"message":error.to_string()})));
+            }
             if error.exit_code() == 0 {
                 let _ = error.print();
                 return ExitCode::SUCCESS;

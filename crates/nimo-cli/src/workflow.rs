@@ -1,0 +1,183 @@
+use clap::Args;
+use nimo_core::{Error, Project, Result, money::Usd};
+use nimo_production::{ProduceOptions, planner::PlanOptions};
+use nimo_provider::{
+    openrouter::OpenRouter,
+    staging::{AssetStager, MockStager, S3Stager, UnavailableStager},
+};
+use serde_json::Value;
+use std::io::{IsTerminal, Write};
+#[derive(Debug, Clone, Args)]
+pub struct SpendArgs {
+    #[arg(long)]
+    pub budget_usd: Option<Usd>,
+    #[arg(long)]
+    pub approve_spend: bool,
+}
+#[derive(Debug, Clone, Args)]
+pub struct ProduceArgs {
+    #[arg(
+        long,
+        help = "Experimental provider audio; voice identity and wording remain unverified"
+    )]
+    pub experimental_native_audio: bool,
+    #[command(flatten)]
+    pub spend: SpendArgs,
+    #[arg(long)]
+    pub max_attempts: Option<u32>,
+    #[arg(long)]
+    pub video_model: Option<String>,
+    #[arg(long)]
+    pub planner_model: Option<String>,
+    #[arg(long)]
+    pub voice_model: Option<String>,
+    #[arg(long)]
+    pub qc_model: Option<String>,
+    #[arg(long)]
+    pub parallel: Option<u32>,
+    #[arg(long,default_value="openrouter",value_parser=["openrouter"])]
+    pub provider: String,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub skip_dialogue: bool,
+    #[arg(long)]
+    pub no_auto_render: bool,
+    #[arg(long)]
+    pub resume: Option<String>,
+}
+#[derive(Debug, Clone, Args)]
+pub struct PlanArgs {
+    #[command(flatten)]
+    pub spend: SpendArgs,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long)]
+    pub replace_draft: bool,
+}
+pub fn stager(project: &Project, fixture: bool) -> Result<Box<dyn AssetStager>> {
+    if fixture {
+        return Ok(Box::new(MockStager));
+    }
+    match S3Stager::from_config(&nimo_core::config::effective(Some(project))?)? {
+        Some(stager) => Ok(Box::new(stager)),
+        None => Ok(Box::new(UnavailableStager)),
+    }
+}
+pub fn confirm(spend: &SpendArgs, json_mode: bool, notice: &Value) -> Result<bool> {
+    if !std::io::stdin().is_terminal() || json_mode {
+        return Ok(spend.approve_spend);
+    }
+    let cap = spend.budget_usd.ok_or_else(|| {
+        Error::new(
+            6,
+            "BUDGET_REQUIRED",
+            "Supply an explicit --budget-usd before approval",
+        )
+    })?;
+    eprintln!("{}", serde_json::to_string_pretty(notice)?);
+    eprint!("Authorize this plan up to ${cap}? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(["y", "yes"].contains(&answer.trim().to_ascii_lowercase().as_str()))
+}
+pub async fn produce(
+    project: &Project,
+    id: &str,
+    args: &ProduceArgs,
+    json_mode: bool,
+    shot: Option<String>,
+) -> Result<Value> {
+    use nimo_provider::ModelProvider;
+    let provider = OpenRouter::from_env()?;
+    let stager = stager(project, provider.fixture())?;
+    let engine = nimo_media::Ffmpeg::default();
+    let mut options = ProduceOptions {
+        experimental_native_audio: args.experimental_native_audio,
+        authorized_asset_hashes: None,
+        authorized_plan_hash: None,
+        parent_run_id: None,
+        budget: args.spend.budget_usd,
+        approved: args.spend.approve_spend,
+        max_attempts: args.max_attempts,
+        video_model: args.video_model.clone(),
+        planner_model: args.planner_model.clone(),
+        voice_model: args.voice_model.clone(),
+        qc_model: args.qc_model.clone(),
+        parallel: args.parallel,
+        dry_run: args.dry_run,
+        skip_dialogue: args.skip_dialogue,
+        no_auto_render: args.no_auto_render,
+        resume: args.resume.clone(),
+        only_shot: shot,
+    };
+    if !options.dry_run && options.resume.is_none() {
+        if project.scene(id)?.shots.is_empty() {
+            let envelope =
+                nimo_production::planning_envelope(project, id, &options, &provider, &engine)
+                    .await?;
+            options.approved = confirm(&args.spend, json_mode, &envelope)?;
+            if options.approved && (!std::io::stdin().is_terminal() || json_mode) {
+                eprintln!("{}", serde_json::to_string(&envelope)?);
+            }
+            return nimo_production::produce(
+                project,
+                id,
+                &options,
+                &provider,
+                stager.as_ref(),
+                &engine,
+            )
+            .await;
+        }
+        let quote =
+            nimo_production::quote(project, id, &options, &provider, stager.as_ref(), &engine)
+                .await?;
+        if !quote.blockers.is_empty() {
+            return Err(
+                Error::new(4, "BLOCKED_PREFLIGHT", "Resolve production blockers first")
+                    .context(serde_json::to_value(quote)?),
+            );
+        }
+        options.authorized_plan_hash = Some(quote.plan_hash.clone());
+        let notice = serde_json::json!({"scene_id":id,"cap_usd":quote.budget_usd,"maximum_usd":quote.maximum_usd,"max_attempts":quote.max_attempts,"parallel":quote.parallel,"plan_hash":quote.plan_hash,"models":quote.shots.iter().map(|s|serde_json::json!({"shot_id":s.shot_id,"video":s.model.id,"speech":s.audio.iter().map(|a|&a.request.model).collect::<Vec<_>>()})).collect::<Vec<_>>(),"data_egress":quote.data_egress});
+        options.approved = confirm(&args.spend, json_mode, &notice)?;
+        if options.approved && (!std::io::stdin().is_terminal() || json_mode) {
+            eprintln!("{}", serde_json::to_string(&notice)?);
+        }
+    }
+    nimo_production::produce(project, id, &options, &provider, stager.as_ref(), &engine).await
+}
+pub async fn plan(project: &Project, id: &str, args: &PlanArgs, json_mode: bool) -> Result<Value> {
+    let provider = OpenRouter::from_env()?;
+    let mut options = PlanOptions {
+        quote_only: false,
+        authorized_plan_hash: None,
+        model: args.model.clone(),
+        budget: args.spend.budget_usd,
+        approved: args.spend.approve_spend,
+        dry_run: args.dry_run,
+        replace_draft: args.replace_draft,
+    };
+    if !options.dry_run {
+        let preview = nimo_production::planner::plan(
+            project,
+            id,
+            &PlanOptions {
+                quote_only: true,
+                ..options.clone()
+            },
+            &provider,
+        )
+        .await?;
+        options.authorized_plan_hash = preview["plan_hash"].as_str().map(str::to_owned);
+        options.approved = confirm(&args.spend, json_mode, &preview)?;
+        if options.approved && (!std::io::stdin().is_terminal() || json_mode) {
+            eprintln!("{}", serde_json::to_string(&preview)?);
+        }
+    }
+    nimo_production::planner::plan(project, id, &options, &provider).await
+}

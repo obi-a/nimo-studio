@@ -10,8 +10,85 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .current_dir(root)
         .env("NIMO_CONFIG_HOME", root.join("user-config"))
         .env_remove("OPENROUTER_API_KEY")
+        .env_remove("OPENROUTER_BASE_URL")
+        .env_remove("NIMO_ALLOW_MOCK_PROVIDER")
         .output()
         .unwrap()
+}
+
+#[test]
+fn json_help_version_and_completions_follow_the_public_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["--help", "--json"],
+        vec!["--version", "--json"],
+        vec!["completions", "bash", "--json"],
+    ] {
+        let out = run(dir.path(), &args);
+        assert!(out.status.success());
+        let value = json(&out);
+        assert_eq!(
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["data", "errors", "ok", "schema"]
+        );
+        assert_eq!(value["schema"], "nimo-cli-result/0.1");
+        assert!(value["errors"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn user_defaults_take_precedence_without_rewriting_project_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        run(dir.path(), &["new", "film", "--template", "demo"])
+            .status
+            .success()
+    );
+    let project = dir.path().join("film");
+    let before = std::fs::read(project.join("nimo.toml")).unwrap();
+    assert!(
+        run(
+            &project,
+            &["config", "set", "defaults.width", "1280", "--scope", "user"]
+        )
+        .status
+        .success()
+    );
+    let out = run(&project, &["project", "info", "--json"]);
+    assert_eq!(json(&out)["data"]["defaults"]["width"], 1280);
+    let out = run(&project, &["config", "show", "--effective", "--json"]);
+    assert_eq!(json(&out)["data"]["defaults.width"]["source"], "user");
+    assert_eq!(before, std::fs::read(project.join("nimo.toml")).unwrap());
+}
+
+#[test]
+fn project_validation_detects_changed_approved_reference_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        run(dir.path(), &["new", "film", "--template", "demo"])
+            .status
+            .success()
+    );
+    let project = dir.path().join("film");
+    assert!(
+        run(&project, &["refs", "approve", "ada-test-v001", "--confirm"])
+            .status
+            .success()
+    );
+    std::fs::write(
+        project.join("characters/ada/references/approved/test-reference.png"),
+        b"changed after approval",
+    )
+    .unwrap();
+    let out = run(&project, &["project", "validate", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("REFERENCE_HASH_CHANGED"));
 }
 fn json(out: &Output) -> Value {
     serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {

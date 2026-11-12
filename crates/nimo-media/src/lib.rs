@@ -119,6 +119,10 @@ impl Ffmpeg {
                 "error",
                 "-nostdin",
                 "-xerror",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-f",
+                "mov",
                 "-i",
             ])
             .arg(path)
@@ -132,6 +136,10 @@ impl MediaEngine for Ffmpeg {
             .args([
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-f",
+                "mov",
                 "-show_streams",
                 "-show_format",
                 "-of",
@@ -389,9 +397,26 @@ pub fn render(
     let stage = tempfile::tempdir_in(output_parent)?;
     let mut timeline = vec![];
     let mut warnings = vec![];
+    let dialogue_issue = nimo_core::script::validate_assignment(
+        &scene.document.metadata,
+        &scene.document.body,
+        &scene
+            .shots
+            .iter()
+            .flat_map(|s| &s.metadata.dialogue)
+            .collect::<Vec<_>>(),
+        true,
+    )
+    .err();
+    if let Some(error) = &dialogue_issue {
+        if !options.allow_partial {
+            return Err(Error::new(8, &error.code, &error.message));
+        }
+        warnings.push(error.message.clone());
+    }
     let mut time = 0.0;
-    let mut fixture = false;
-    let mut partial = !missing.is_empty();
+    let mut fixture = !missing.is_empty();
+    let mut partial = !missing.is_empty() || dialogue_issue.is_some();
     let mut commands: Vec<Vec<String>> = vec![];
     let defaults = &project.config.defaults;
     for (index, (shot, take)) in scene.shots.iter().zip(inputs).enumerate() {
@@ -407,7 +432,10 @@ pub fn render(
                     shot.metadata.id, probe.duration_seconds
                 ));
             }
-            if shot.metadata.requires_dialogue && take.audio.is_empty() {
+            if shot.metadata.has_dialogue()
+                && take.audio.is_empty()
+                && !(take.provenance["native_audio_experimental"] == true && probe.audio)
+            {
                 if !options.allow_partial {
                     return Err(Error::new(
                         8,
@@ -418,9 +446,23 @@ pub fn render(
                 partial = true;
                 warnings.push(format!("Dialogue missing for {}", shot.metadata.id));
             }
+            if take.provenance["native_audio_experimental"] == true {
+                warnings.push("Experimental native audio: actor voice identity, wording, and lip sync are unverified".into());
+            }
             let mut command = Command::new(&engine.ffmpeg);
             command
-                .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i"])
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-n",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-f",
+                    "mov",
+                    "-i",
+                ])
                 .arg(&path);
             let audio_filter;
             if take.audio.is_empty() {
@@ -446,7 +488,9 @@ pub fn render(
                             "Audio bytes or timing invalid",
                         ));
                     }
-                    command.arg("-i").arg(path);
+                    command
+                        .args(["-protocol_whitelist", "file,pipe", "-f", "mp3", "-i"])
+                        .arg(path);
                     let offset = (audio.offset_seconds * 1000.0).round() as u64;
                     filters.push(format!("[{}:a]aresample=48000,loudnorm=I=-16:TP=-1.5:LRA=11,adelay={offset}|{offset}[a{i}]",i+1));
                     labels.push_str(&format!("[a{i}]"));

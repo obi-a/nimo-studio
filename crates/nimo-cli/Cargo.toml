@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+readme = "../../README.md"
 
 [[bin]]
 name = "nimo"
@@ -26,3 +27,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[package.metadata.dist]
+dist = true
+include = ["../../docs"]

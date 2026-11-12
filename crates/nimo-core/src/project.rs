@@ -158,6 +158,11 @@ pub struct ShotMeta {
     #[serde(flatten)]
     pub extra: Extra,
 }
+impl ShotMeta {
+    pub fn has_dialogue(&self) -> bool {
+        self.requires_dialogue || !self.dialogue.is_empty()
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntityMeta {
     pub id: String,
@@ -308,6 +313,51 @@ pub fn slug(title: &str) -> Result<String> {
     Ok(result)
 }
 
+pub fn validate_config(config: &ProjectConfig) -> Result<()> {
+    if config.schema != PROJECT_SCHEMA {
+        return Err(Error::new(
+            2,
+            "UNSUPPORTED_SCHEMA",
+            format!(
+                "Supported schema: {PROJECT_SCHEMA}; found {}",
+                config.schema
+            ),
+        ));
+    }
+    if !valid_slug(&config.id)
+        || config.title.trim().is_empty()
+        || config.defaults.framerate == 0
+        || config.defaults.framerate > 240
+        || config.defaults.width == 0
+        || config.defaults.height == 0
+        || config.defaults.width > 8192
+        || config.defaults.height > 8192
+        || !config.defaults.width.is_multiple_of(2)
+        || !config.defaults.height.is_multiple_of(2)
+        || config.production.max_parallel_jobs == 0
+        || config.production.max_parallel_jobs > 32
+        || config.production.max_attempts_per_shot == 0
+        || config.production.max_attempts_per_shot > 10
+    {
+        return Err(Error::new(
+            2,
+            "INVALID_CONFIG",
+            "Invalid project ID, title, dimensions, frame rate, concurrency, or attempts",
+        ));
+    }
+    if config.production.reference_policy != "approved-only"
+        || !config.production.require_explicit_spend_approval
+        || !config.production.require_approved_voices_for_dialogue
+    {
+        return Err(Error::new(
+            2,
+            "UNSAFE_POLICY",
+            "v0.1 requires approved references/voices and explicit spending consent",
+        ));
+    }
+    Ok(())
+}
+
 impl Project {
     pub fn open(start: &Path) -> Result<Self> {
         Self::load(&discover(start)?)
@@ -317,47 +367,7 @@ impl Project {
         let config: ProjectConfig =
             toml::from_str(&fs::read_to_string(safe_join(&root, "nimo.toml")?)?)
                 .map_err(|e| Error::new(2, "INVALID_CONFIG", e.to_string()))?;
-        if config.schema != PROJECT_SCHEMA {
-            return Err(Error::new(
-                2,
-                "UNSUPPORTED_SCHEMA",
-                format!(
-                    "Supported schema: {PROJECT_SCHEMA}; found {}",
-                    config.schema
-                ),
-            ));
-        }
-        if !valid_slug(&config.id)
-            || config.title.trim().is_empty()
-            || config.defaults.framerate == 0
-            || config.defaults.framerate > 240
-            || config.defaults.width == 0
-            || config.defaults.height == 0
-            || config.defaults.width > 8192
-            || config.defaults.height > 8192
-            || !config.defaults.width.is_multiple_of(2)
-            || !config.defaults.height.is_multiple_of(2)
-            || config.production.max_parallel_jobs == 0
-            || config.production.max_parallel_jobs > 32
-            || config.production.max_attempts_per_shot == 0
-            || config.production.max_attempts_per_shot > 10
-        {
-            return Err(Error::new(
-                2,
-                "INVALID_CONFIG",
-                "Invalid project ID, title, dimensions, frame rate, concurrency, or attempts",
-            ));
-        }
-        if config.production.reference_policy != "approved-only"
-            || !config.production.require_explicit_spend_approval
-            || !config.production.require_approved_voices_for_dialogue
-        {
-            return Err(Error::new(
-                2,
-                "UNSAFE_POLICY",
-                "v0.1 requires approved references/voices and explicit spending consent",
-            ));
-        }
+        validate_config(&config)?;
         let mut project = Self {
             root,
             config,

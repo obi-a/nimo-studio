@@ -155,6 +155,24 @@ pub fn select(project: &Project, shot_id: &str, take_id: &str, status: &str) -> 
             "Take belongs to a different shot",
         ));
     }
+    let path = safe_join(&project.root, &selected.path)?;
+    if !path.is_file() || crate::fs::hash(&path)? != selected.sha256 {
+        return Err(Error::new(
+            8,
+            "TAKE_MEDIA_CHANGED",
+            "Restore the registered take media before selecting or approving it",
+        ));
+    }
+    for audio in &selected.audio {
+        let path = safe_join(&project.root, &audio.path)?;
+        if !path.is_file() || crate::fs::hash(&path)? != audio.sha256 {
+            return Err(Error::new(
+                8,
+                "TAKE_AUDIO_CHANGED",
+                "Restore the registered dialogue before selecting or approving the take",
+            ));
+        }
+    }
     let _lock = Lock::acquire(&safe_join(
         &project.root,
         format!(".nimo/state/selections-{}.lock", scene.document.metadata.id),

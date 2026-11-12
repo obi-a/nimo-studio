@@ -28,6 +28,7 @@ const KEYS: &[&str] = &[
     "production.max_parallel_jobs",
     "production.max_attempts_per_shot",
     "providers.default",
+    "providers.ignore",
     "models.text",
     "models.video",
     "models.image",
@@ -42,10 +43,14 @@ const KEYS: &[&str] = &[
 pub fn effective(project: Option<&Project>) -> Result<Value> {
     let mut result = json!({});
     let builtins = json!({"defaults":{"width":1920,"height":1080,"framerate":24,"aspect_ratio":"16:9","language":"en-US"},"production":{"max_parallel_jobs":2,"max_attempts_per_shot":2},"providers":{"default":"openrouter"}});
-    let project_value = project
-        .map(|p| serde_json::to_value(&p.config))
-        .transpose()?
-        .unwrap_or(json!({}));
+    let project_value = if let Some(project) = project {
+        let value: toml::Value =
+            toml::from_str(&fs::read_to_string(safe_join(&project.root, "nimo.toml")?)?)
+                .map_err(|e| Error::new(2, "INVALID_CONFIG", e.to_string()))?;
+        serde_json::to_value(value)?
+    } else {
+        json!({})
+    };
     let path = user_path()?;
     let user: toml::Value = if path.exists() {
         toml::from_str(&fs::read_to_string(path)?)
@@ -112,7 +117,34 @@ pub fn set(project: Option<&Project>, scope: &str, key: &str, value: &str) -> Re
     let (table, field) = key
         .split_once('.')
         .ok_or_else(|| Error::new(2, "INVALID_CONFIG_KEY", "Expected table.field"))?;
-    let item = if [
+    if key == "privacy.data_collection" && !["allow", "deny"].contains(&value) {
+        return Err(Error::new(
+            2,
+            "INVALID_CONFIG_VALUE",
+            "data_collection must be allow or deny",
+        ));
+    }
+    let item = if field == "ignore" {
+        let providers = serde_json::from_str::<Vec<String>>(value).map_err(|_| {
+            Error::new(
+                2,
+                "INVALID_CONFIG_VALUE",
+                "providers.ignore expects a JSON array of provider slugs",
+            )
+        })?;
+        let mut array = toml_edit::Array::new();
+        for provider in providers {
+            if !crate::project::valid_slug(&provider) {
+                return Err(Error::new(
+                    2,
+                    "INVALID_CONFIG_VALUE",
+                    "Expected provider slugs",
+                ));
+            }
+            array.push(provider);
+        }
+        toml_edit::value(array)
+    } else if [
         "width",
         "height",
         "framerate",
@@ -160,4 +192,23 @@ pub fn set(project: Option<&Project>, scope: &str, key: &str, value: &str) -> Re
     doc[table][field] = item;
     atomic_write(&path, doc.to_string().as_bytes(), true)?;
     Ok(json!({"key":key,"scope":scope,"updated":true}))
+}
+
+/// Resolve runtime defaults without changing the film's configuration bytes.
+pub fn apply_effective(project: &mut Project) -> Result<()> {
+    let resolved = effective(Some(project))?;
+    let mut config = serde_json::to_value(&project.config)?;
+    for key in KEYS {
+        if (key.starts_with("defaults.") || key.starts_with("production."))
+            && let Some(value) = resolved[*key].get("value")
+            && let Some((table, field)) = key.split_once('.')
+        {
+            config[table][field] = value.clone();
+        }
+    }
+    let config: crate::ProjectConfig = serde_json::from_value(config)
+        .map_err(|e| Error::new(2, "INVALID_EFFECTIVE_CONFIG", e.to_string()))?;
+    crate::project::validate_config(&config)?;
+    project.config = config;
+    Ok(())
 }

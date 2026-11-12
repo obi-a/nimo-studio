@@ -42,3 +42,14 @@ zip = { version = "6", default-features = false, features = ["deflate"] }
 [profile.release]
 lto = "thin"
 strip = true
+
+[profile.dist]
+inherits = "release"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

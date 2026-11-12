@@ -548,6 +548,10 @@ pub fn resolve_shot(
         if !needs
             .iter()
             .any(|n| n.entity == *character && n.role == "face-master")
+            && (m.has_dialogue()
+                || !needs
+                    .iter()
+                    .any(|n| n.entity == *character && n.role == "full-body"))
         {
             needs.push(ReferenceNeed {
                 entity: character.clone(),
@@ -573,13 +577,54 @@ pub fn resolve_shot(
             }
         }
     }
-    for (entity, role) in m
-        .vehicles
-        .iter()
-        .map(|v| (v, "vehicle-exterior"))
-        .chain(m.location.iter().map(|l| (l, "location-master")))
-    {
-        if !needs.iter().any(|n| n.entity == *entity) {
+    if m.has_dialogue() {
+        for character in &m.characters {
+            if !needs
+                .iter()
+                .any(|n| n.entity == *character && n.role.starts_with("wardrobe-"))
+            {
+                let approved = manifest(project, character)?
+                    .assets
+                    .into_iter()
+                    .filter(|a| a.status == "approved" && a.role.starts_with("wardrobe-"))
+                    .map(|a| a.role)
+                    .collect::<std::collections::BTreeSet<_>>();
+                let role = if approved.len() == 1 {
+                    approved
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "wardrobe-default".into())
+                } else {
+                    "wardrobe-default".into()
+                };
+                needs.push(ReferenceNeed {
+                    entity: character.clone(),
+                    role,
+                    asset_id: None,
+                });
+            }
+        }
+    }
+    let inherited_location = m
+        .location
+        .as_ref()
+        .or(scene.document.metadata.location.as_ref());
+    for (entity, role) in m.vehicles.iter().map(|v| (v, "vehicle-exterior")).chain(
+        inherited_location
+            .into_iter()
+            .map(|l| (l, "location-master")),
+    ) {
+        if !needs.iter().any(|n| {
+            n.entity == *entity
+                && [
+                    "location-master",
+                    "vehicle-exterior",
+                    "cockpit-interior",
+                    "first-frame",
+                    "last-frame",
+                ]
+                .contains(&n.role.as_str())
+        }) {
             needs.push(ReferenceNeed {
                 entity: entity.clone(),
                 role: role.into(),
@@ -659,7 +704,7 @@ pub fn resolve_shot(
             "Declare exact dialogue turns and canonical speaker IDs before generation",
         ));
     }
-    if m.requires_dialogue || !m.dialogue.is_empty() {
+    if m.has_dialogue() {
         let speakers = if m.dialogue.is_empty() {
             m.characters.clone()
         } else {
@@ -725,9 +770,35 @@ pub fn preflight(project: &Project, id: &str) -> Result<Preflight> {
         ));
     }
     for shot in &scene.shots {
-        let resolved = resolve_shot(project, scene, shot)?;
+        let mut resolved = resolve_shot(project, scene, shot)?;
+        if let Err(error) = nimo_core::script::validate_assignment(
+            &scene.document.metadata,
+            &scene.document.body,
+            &shot.metadata.dialogue.iter().collect::<Vec<_>>(),
+            false,
+        ) {
+            resolved.blockers.push(block(
+                &shot.metadata.id,
+                None,
+                None,
+                &error.code,
+                error.message,
+            ));
+        }
         blockers.extend(resolved.blockers.clone());
         shots.push(resolved);
+    }
+    if let Err(error) = nimo_core::script::validate_assignment(
+        &scene.document.metadata,
+        &scene.document.body,
+        &scene
+            .shots
+            .iter()
+            .flat_map(|s| &s.metadata.dialogue)
+            .collect::<Vec<_>>(),
+        true,
+    ) {
+        blockers.push(block(id, None, None, &error.code, error.message));
     }
     Ok(Preflight {
         scene_id: id.into(),
@@ -736,6 +807,57 @@ pub fn preflight(project: &Project, id: &str) -> Result<Preflight> {
         blockers,
         paid_jobs: 0,
     })
+}
+
+/// Validate registered media without treating an unapproved candidate as a malformed project.
+pub fn validate_library(project: &Project) -> Vec<nimo_core::Diagnostic> {
+    let mut diagnostics = vec![];
+    for entity in &project.entities {
+        let id = &entity.document.metadata.id;
+        match manifest(project, id) {
+            Err(error) => diagnostics.push(nimo_core::Diagnostic {
+                severity: "ERROR".into(),
+                code: error.code,
+                message: error.message,
+                path: entity.directory.join("references/manifest.yaml"),
+                hint: None,
+            }),
+            Ok(library) => {
+                for asset in library.assets {
+                    if let Err(error) = verify(project, id, &asset) {
+                        diagnostics.push(nimo_core::Diagnostic {
+                            severity: if asset.status == "approved" {
+                                "ERROR"
+                            } else {
+                                "WARNING"
+                            }
+                            .into(),
+                            code: error.code,
+                            message: error.message,
+                            path: entity.directory.join("references").join(asset.path),
+                            hint: Some(
+                                "Restore the registered media bytes or import a new version".into(),
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        if entity.kind == "character"
+            && safe_join(&project.root, entity.directory.join("voice.yaml"))
+                .is_ok_and(|p| p.exists())
+            && let Err(error) = voice(project, id)
+        {
+            diagnostics.push(nimo_core::Diagnostic {
+                severity: "ERROR".into(),
+                code: error.code,
+                message: error.message,
+                path: entity.directory.join("voice.yaml"),
+                hint: None,
+            });
+        }
+    }
+    diagnostics
 }
 
 #[cfg(test)]
@@ -790,5 +912,88 @@ mod tests {
                 .iter()
                 .any(|b| b.role.as_deref() == Some("face-master"))
         );
+    }
+    #[test]
+    fn synthetic_legacy_zip_preserves_files_and_blocks_unapproved_dialogue_production() {
+        use std::io::{Cursor, Write};
+        let mut files = nimo_core::scaffold::files("Legacy fixture", "demo").unwrap();
+        files.remove(&PathBuf::from("nimo.toml"));
+        files.insert("studio.toml".into(), b"format_version = \"0.1\"\nproject_id = \"legacy-fixture\"\ntitle = \"Legacy fixture\"\n[video]\nframerate = 24\n[storage]\nmedia_backend = \"local\"\n".to_vec());
+        let scene_path = PathBuf::from("scenes/SC001-a-light-across-the-harbor/scene.md");
+        let shot_path = PathBuf::from("scenes/SC001-a-light-across-the-harbor/shots/SH002.md");
+        let mut scene = nimo_core::project::parse_document::<nimo_core::SceneMeta>(
+            std::str::from_utf8(&files[&scene_path]).unwrap(),
+            scene_path.clone(),
+        )
+        .unwrap();
+        scene.metadata.requires_dialogue = true;
+        scene
+            .body
+            .push_str("\n## Dialogue\n**ADA:** Hold course.\n");
+        files.insert(
+            scene_path,
+            nimo_core::project::document_bytes(&scene.metadata, &scene.body).unwrap(),
+        );
+        let mut shot = nimo_core::project::parse_document::<ShotMeta>(
+            std::str::from_utf8(&files[&shot_path]).unwrap(),
+            shot_path.clone(),
+        )
+        .unwrap();
+        shot.metadata.requires_dialogue = true;
+        shot.metadata.dialogue.push(nimo_core::Dialogue {
+            speaker: "ada".into(),
+            text: "Hold course.".into(),
+            offset_seconds: None,
+        });
+        files.insert(
+            shot_path,
+            nimo_core::project::document_bytes(&shot.metadata, &shot.body).unwrap(),
+        );
+        files.insert(
+            "scenes/SC001-a-light-across-the-harbor/production.yaml".into(),
+            b"legacy_notes: preserve verbatim\r\n".to_vec(),
+        );
+        let mut zip = zip::ZipWriter::new(Cursor::new(vec![]));
+        for (path, bytes) in &files {
+            zip.start_file(
+                path.to_string_lossy().replace('\\', "/"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        zip::ZipArchive::new(Cursor::new(zip.finish().unwrap().into_inner()))
+            .unwrap()
+            .extract(dir.path())
+            .unwrap();
+        assert_eq!(
+            Project::open(dir.path()).unwrap_err().code,
+            "LEGACY_PROJECT"
+        );
+        nimo_core::migrate::migrate(dir.path(), "studio-0.1", false).unwrap();
+        assert!(!dir.path().join("nimo.toml").exists());
+        assert!(!dir.path().join(".nimo").exists());
+        nimo_core::migrate::migrate(dir.path(), "studio-0.1", true).unwrap();
+        let p = Project::load(dir.path()).unwrap();
+        p.ensure_valid().unwrap();
+        let report = preflight(&p, "SC001").unwrap();
+        assert!(!report.ready);
+        assert_eq!(report.paid_jobs, 0);
+        assert!(
+            report
+                .blockers
+                .iter()
+                .any(|b| b.code == "REFERENCE_UNAPPROVED" && b.entity.as_deref() == Some("ada"))
+        );
+        assert!(
+            report
+                .blockers
+                .iter()
+                .any(|b| b.code.starts_with("VOICE_") && b.entity.as_deref() == Some("ada"))
+        );
+        for (path, bytes) in files {
+            assert_eq!(fs::read(dir.path().join(path)).unwrap(), bytes);
+        }
     }
 }

@@ -2,6 +2,8 @@
 use crate::*;
 use std::sync::Mutex;
 pub struct MockProvider {
+    pub chat_responses: Mutex<std::collections::VecDeque<ChatResponse>>,
+    pub audio_bytes: Option<Vec<u8>>,
     pub models: Vec<ModelCaps>,
     pub video: Vec<u8>,
     pub submissions: Mutex<Vec<VideoRequest>>,
@@ -9,7 +11,7 @@ pub struct MockProvider {
 }
 impl MockProvider {
     pub fn new(video: Vec<u8>) -> Self {
-        Self {models:vec![ModelCaps::from_raw(json!({"id":"fixture/video","supported_durations":[2,4,8],"supported_resolutions":["1080p","720p"],"supported_aspect_ratios":["16:9"],"max_input_references":16,"pricing_skus":{"per-video-second":"0.01"}}),ModelKind::Video).expect("static fixture")],video,submissions:Mutex::new(vec![]),poll_status:"completed".into()}
+        Self {chat_responses:Mutex::new(Default::default()),audio_bytes:None,models:vec![ModelCaps::from_raw(json!({"id":"fixture/video","supported_durations":[2,4,8],"supported_resolutions":["1080p","720p"],"supported_aspect_ratios":["16:9"],"max_input_references":16,"pricing_skus":{"per-video-second":"0.01"}}),ModelKind::Video).expect("static fixture")],video,submissions:Mutex::new(vec![]),poll_status:"completed".into()}
     }
 }
 #[async_trait]
@@ -29,6 +31,14 @@ impl ModelProvider for MockProvider {
             .collect())
     }
     async fn chat(&self, _: &ChatRequest) -> Result<ChatResponse> {
+        if let Some(response) = self
+            .chat_responses
+            .lock()
+            .map_err(|_| Error::new(10, "MOCK_LOCK", "Mock chat lock poisoned"))?
+            .pop_front()
+        {
+            return Ok(response);
+        }
         Ok(ChatResponse {
             id: "mock-chat".into(),
             message: json!({"role":"assistant","content":"Offline fixture director response"}),
@@ -43,6 +53,13 @@ impl ModelProvider for MockProvider {
         ))
     }
     async fn synthesize_speech(&self, _: &SpeechRequest) -> Result<AudioResult> {
+        if let Some(bytes) = &self.audio_bytes {
+            return Ok(AudioResult {
+                bytes: bytes.clone(),
+                content_type: "audio/mpeg".into(),
+                generation_id: Some("mock-speech".into()),
+            });
+        }
         Err(Error::new(
             5,
             "MOCK_UNCONFIGURED",
