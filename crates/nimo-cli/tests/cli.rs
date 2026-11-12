@@ -139,3 +139,43 @@ fn secret_configuration_is_rejected_and_legacy_is_detected() {
     assert!(!dir.path().join("nimo.toml").exists());
     assert!(!dir.path().join(".nimo").exists());
 }
+
+#[test]
+fn canon_approval_requires_director_flags_and_demo_is_not_live() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        run(dir.path(), &["new", "film", "--template", "demo"])
+            .status
+            .success()
+    );
+    let p = dir.path().join("film");
+    let out = run(&p, &["refs", "show", "SC001", "--json"]);
+    assert!(out.status.success());
+    assert_eq!(json(&out)["data"]["ready"], false);
+    let out = run(&p, &["refs", "approve", "ada-test-v001", "--yes", "--json"]);
+    assert_eq!(out.status.code(), Some(7));
+    let out = run(
+        &p,
+        &["refs", "approve", "ada-test-v001", "--confirm", "--json"],
+    );
+    assert!(out.status.success());
+    let out = run(&p, &["scene", "preflight", "SC001", "--json"]);
+    assert_eq!(out.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("FIXTURE_REFERENCE"));
+    assert_eq!(json(&out)["data"]["paid_jobs"], 0);
+    let out = run(
+        &p,
+        &[
+            "voice",
+            "set",
+            "ada",
+            "--model",
+            "test/model",
+            "--voice",
+            "test-voice",
+            "--approve",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(7));
+}

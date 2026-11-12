@@ -128,6 +128,23 @@ pub fn files(name: &str, template: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
             }
         }
     }
+    if template == "demo" {
+        let image = include_bytes!("../../../templates/demo/reference.png");
+        for (kind, id, role) in [
+            ("character", "ada", "face-master"),
+            ("character", "bo", "face-master"),
+            ("vehicle", "skiff", "vehicle-exterior"),
+            ("location", "harbor", "location-master"),
+            ("location", "observatory", "location-master"),
+        ] {
+            let base = format!("{kind}s/{id}/references");
+            files.insert(
+                PathBuf::from(format!("{base}/candidates/test-reference.png")),
+                image.to_vec(),
+            );
+            files.insert(PathBuf::from(format!("{base}/manifest.yaml")),format!("schema: nimo-references/0.1\nentity_id: {id}\nassets:\n  - id: {id}-test-v001\n    role: {role}\n    status: candidate\n    path: candidates/test-reference.png\n    sha256: {}\n    width: 32\n    height: 32\n    version: 1\n    mime: image/png\n    source: bundled-original-fixture\n    rights: original-fiction\n    fixture: true\n",crate::fs::hash_bytes(image)).into_bytes());
+        }
+    }
     Ok(files)
 }
 

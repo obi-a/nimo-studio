@@ -57,6 +57,10 @@ enum Commands {
     Vehicle(InspectCommand),
     #[command(subcommand)]
     Location(InspectCommand),
+    #[command(subcommand)]
+    Refs(RefsCommand),
+    #[command(subcommand)]
+    Voice(VoiceCommand),
     /// Generate shell completions.
     Completions { shell: clap_complete::Shell },
 }
@@ -94,6 +98,11 @@ enum InspectCommand {
 }
 #[derive(Debug, Subcommand)]
 enum SceneCommand {
+    Preflight {
+        id: String,
+        #[arg(long)]
+        video_model: Option<String>,
+    },
     List {
         #[arg(long)]
         status: Option<String>,
@@ -107,6 +116,58 @@ enum SceneCommand {
         id: Option<String>,
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RefsCommand {
+    Import {
+        file: PathBuf,
+        #[arg(long,value_parser=["character","vehicle","location"])]
+        entity_type: String,
+        #[arg(long)]
+        entity: String,
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        candidate: bool,
+        #[arg(long,default_value="unknown",value_parser=["unknown","original-fiction","licensed","consented"])]
+        rights: String,
+    },
+    List {
+        entity_id: String,
+    },
+    Approve {
+        asset_id: String,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        confirm: bool,
+    },
+    Show {
+        scene_id: String,
+    },
+    Validate {
+        scene_id: String,
+    },
+}
+#[derive(Debug, Subcommand)]
+enum VoiceCommand {
+    Show {
+        character_id: String,
+    },
+    Set {
+        character_id: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long, conflicts_with = "reference")]
+        voice: Option<String>,
+        #[arg(long)]
+        reference: Option<PathBuf>,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long,default_value="unknown",value_parser=["unknown","original-fiction","licensed","consented"])]
+        rights: String,
     },
 }
 
@@ -129,6 +190,72 @@ fn info(project: &Project) -> Value {
 }
 async fn execute(cli: &Cli) -> Result<Value> {
     match cli.command.as_ref() {
+        Some(Commands::Refs(command)) => {
+            let p = open(cli)?;
+            match command {
+                RefsCommand::Import {
+                    file,
+                    entity_type,
+                    entity,
+                    role,
+                    rights,
+                    ..
+                } => Ok(serde_json::to_value(nimo_assets::import(
+                    &p,
+                    file,
+                    entity_type,
+                    entity,
+                    role,
+                    rights,
+                    false,
+                )?)?),
+                RefsCommand::List { entity_id } => nimo_assets::list(&p, entity_id),
+                RefsCommand::Approve {
+                    asset_id,
+                    role,
+                    confirm,
+                } => Ok(serde_json::to_value(nimo_assets::approve(
+                    &p,
+                    asset_id,
+                    role.as_deref(),
+                    nimo_assets::Actor::Director,
+                    *confirm,
+                )?)?),
+                RefsCommand::Show { scene_id } => {
+                    Ok(serde_json::to_value(nimo_assets::preflight(&p, scene_id)?)?)
+                }
+                RefsCommand::Validate { scene_id } => {
+                    preflight_output(nimo_assets::preflight(&p, scene_id)?)
+                }
+            }
+        }
+        Some(Commands::Voice(command)) => {
+            let p = open(cli)?;
+            match command {
+                VoiceCommand::Show { character_id } => {
+                    Ok(serde_json::to_value(nimo_assets::voice(&p, character_id)?)?)
+                }
+                VoiceCommand::Set {
+                    character_id,
+                    model,
+                    voice,
+                    reference,
+                    approve,
+                    rights,
+                } => Ok(serde_json::to_value(nimo_assets::set_voice(
+                    &p,
+                    character_id,
+                    nimo_assets::VoiceOptions {
+                        model,
+                        voice: voice.as_deref(),
+                        reference: reference.as_deref(),
+                        rights,
+                        approve: *approve,
+                    },
+                    nimo_assets::Actor::Director,
+                )?)?),
+            }
+        }
         Some(Commands::New {
             name,
             template,
@@ -178,6 +305,9 @@ async fn execute(cli: &Cli) -> Result<Value> {
         Some(Commands::Scene(command)) => {
             let p = open(cli)?;
             match command {
+                SceneCommand::Preflight { id, .. } => {
+                    preflight_output(nimo_assets::preflight(&p, id)?)
+                }
                 SceneCommand::List { status } => Ok(json!(
                     p.scenes
                         .iter()
@@ -216,6 +346,20 @@ async fn execute(cli: &Cli) -> Result<Value> {
             Cli::command().print_help().map_err(Error::from)?;
             Ok(Value::Null)
         }
+    }
+}
+fn preflight_output(report: nimo_assets::Preflight) -> Result<Value> {
+    let data = serde_json::to_value(&report)?;
+    if report.ready {
+        Ok(data)
+    } else {
+        Err(Error::new(
+            4,
+            "BLOCKED_PREFLIGHT",
+            "Required production dependencies are missing or unapproved",
+        )
+        .context(data)
+        .suggest("nimo refs show SC001"))
     }
 }
 fn inspect(project: &Project, kind: &str, command: &InspectCommand) -> Result<Value> {

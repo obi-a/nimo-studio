@@ -1,7 +1,11 @@
 # Implementation status
 
-M0/M1: Rust workspace, CLI output, project format, embedded scaffolds, configuration, and migration are implemented. Foundation tests are being finalized.
+M0/M1 complete: workspace, CLI contracts, portable parsing, embedded templates, configuration, migration, and executable integration tests.
 
-Remaining milestones: M2 references/voices; M3 real offline rendering; M4 provider adapter; M5 bounded production; M6 agent; M7 packaging and complete documentation.
+M2 complete: image registration, immutable approval records, voice configuration, actor permission boundaries, and role-specific reference preflight. Fixtures remain blocked from live canonical production.
 
-No live API requests have been made. The original private legacy archive is unavailable; only synthetic legacy fixtures are tested.
+M3 in progress: selected takes, real FFmpeg demo/review rendering, versioned manifests, and local job state.
+
+Remaining: M4 provider adapter; M5 bounded production; M6 director agent; M7 packaging and final documentation.
+
+No live API requests have been made. Only a synthetic legacy ZIP has been tested; the original private archive is unavailable.
