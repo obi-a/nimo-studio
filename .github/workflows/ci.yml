@@ -9,11 +9,28 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --yes --no-progress
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+        env:
+          NIMO_REQUIRE_FFMPEG: "1"
+      - run: cargo build --release --locked -p nimo-cli
+      - name: Executable smoke (Unix)
+        if: runner.os != 'Windows'
+        run: python3 scripts/smoke.py target/release/nimo
+      - name: Executable smoke (Windows)
+        if: runner.os == 'Windows'
+        run: python scripts/smoke.py target/release/nimo.exe

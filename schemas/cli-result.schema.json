@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "nimo-cli-result/0.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "ok", "data", "errors"],
+  "properties": {
+    "schema": { "const": "nimo-cli-result/0.1" },
+    "ok": { "type": "boolean" },
+    "data": {},
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "message", "context"],
+        "properties": {
+          "code": { "type": "string" },
+          "message": { "type": "string" },
+          "context": {},
+          "suggested_command": { "type": "string" }
+        }
+      }
+    }
+  }
+}

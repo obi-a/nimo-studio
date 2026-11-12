@@ -30,4 +30,4 @@ tempfile.workspace = true
 
 [package.metadata.dist]
 dist = true
-include = ["../../docs"]
+include = ["../../docs", "../../schemas", "../../NIMO_STUDIO_V0.1_IMPLEMENTATION_PLAN.md"]

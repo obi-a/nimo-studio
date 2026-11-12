@@ -1,0 +1,81 @@
+name: Release archives
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v[0-9]*"]
+permissions:
+  contents: read
+jobs:
+  archives:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            dist_target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+            dist_target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            dist_target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            dist_target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install pinned dist (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          DIST_TARGET: ${{ matrix.dist_target }}
+        run: |
+          curl --proto '=https' --tlsv1.2 -fL "https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-${DIST_TARGET}.tar.xz" -o "$RUNNER_TEMP/dist.tar.xz"
+          tar -xf "$RUNNER_TEMP/dist.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/cargo-dist-${DIST_TARGET}" >> "$GITHUB_PATH"
+      - name: Install pinned dist (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          DIST_TARGET: ${{ matrix.dist_target }}
+        run: |
+          Invoke-WebRequest "https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-$env:DIST_TARGET.zip" -OutFile "$env:RUNNER_TEMP/dist.zip"
+          Expand-Archive "$env:RUNNER_TEMP/dist.zip" "$env:RUNNER_TEMP/dist-tool"
+          (Get-ChildItem "$env:RUNNER_TEMP/dist-tool" -Recurse -Filter dist.exe | Select-Object -First 1).DirectoryName >> $env:GITHUB_PATH
+      - name: Build archives and checksums
+        run: |
+          dist build --artifacts=local --target=${{ matrix.target }}
+          dist manifest --artifacts=local --target=${{ matrix.target }} --no-local-paths --output-format=json > target/nimo-release-manifest.json
+          cp target/nimo-release-manifest.json target/distrib/dist-manifest.json
+      - name: Archive contents
+        uses: actions/upload-artifact@v7
+        with:
+          name: nimo-${{ matrix.target }}
+          path: |
+            target/distrib/*.tar.xz
+            target/distrib/*.zip
+            target/distrib/*.sha256
+            target/distrib/dist-manifest.json
+          if-no-files-found: error
+  draft-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: archives
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create reviewable draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gh release create "$RELEASE_TAG" --draft --verify-tag --title "Nimo Studio $RELEASE_TAG" --notes-file docs/release-notes.md release-assets/*.tar.xz release-assets/*.zip release-assets/*.sha256
