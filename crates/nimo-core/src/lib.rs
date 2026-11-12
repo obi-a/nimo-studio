@@ -4,6 +4,7 @@ pub mod error;
 pub mod fs;
 pub mod media;
 pub mod migrate;
+pub mod money;
 pub mod project;
 pub mod scaffold;
 
