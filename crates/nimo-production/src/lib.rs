@@ -564,6 +564,13 @@ pub async fn produce(
     stager: &dyn AssetStager,
     engine: &Ffmpeg,
 ) -> Result<Value> {
+    if options.dry_run && options.resume.is_some() {
+        return Err(Error::new(
+            2,
+            "CONFLICTING_OPTIONS",
+            "--dry-run cannot be combined with --resume; recovery may poll providers and write files",
+        ));
+    }
     if let Some(id) = &options.resume {
         return resume(project, id, provider, engine).await;
     }
@@ -1121,6 +1128,20 @@ async fn complete(
         }
     }
 }
+fn jobs_complete(jobs: &[Job]) -> bool {
+    jobs.iter().all(|job| {
+        job.state == "completed"
+            // Keep failed QC attempts in history, but let a successful retry supersede them.
+            || (job.kind == "video"
+                && job.state == "qc_failed"
+                && jobs.iter().any(|later| {
+                    later.kind == "video"
+                        && later.shot_id == job.shot_id
+                        && later.attempt > job.attempt
+                        && later.state == "completed"
+                }))
+    })
+}
 fn finalize(
     project: &Project,
     run: &mut Run,
@@ -1134,7 +1155,7 @@ fn finalize(
         return state(
             project,
             run,
-            if skip_dialogue || run.jobs.iter().any(|job| job.state != "completed") {
+            if skip_dialogue || !jobs_complete(&run.jobs) {
                 "partial"
             } else {
                 "completed"
@@ -1151,8 +1172,7 @@ fn finalize(
             allow_partial: true,
         },
     )?;
-    let partial =
-        report.partial || skip_dialogue || run.jobs.iter().any(|j| j.state != "completed");
+    let partial = report.partial || skip_dialogue || !jobs_complete(&run.jobs);
     run.render = Some(report);
     state(project, run, if partial { "partial" } else { "completed" })
 }

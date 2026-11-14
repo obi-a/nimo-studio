@@ -43,7 +43,7 @@ pub struct ProduceArgs {
     pub skip_dialogue: bool,
     #[arg(long)]
     pub no_auto_render: bool,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dry_run")]
     pub resume: Option<String>,
 }
 #[derive(Debug, Clone, Args)]

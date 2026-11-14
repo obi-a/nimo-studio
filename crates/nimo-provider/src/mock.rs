@@ -1,8 +1,13 @@
 //! Deterministic provider for offline tests; all outputs retain fixture provenance.
 use crate::*;
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 pub struct MockProvider {
     pub chat_responses: Mutex<std::collections::VecDeque<ChatResponse>>,
+    pub video_responses: Mutex<std::collections::VecDeque<Vec<u8>>>,
+    pub video_polls: AtomicUsize,
     pub audio_bytes: Option<Vec<u8>>,
     pub models: Vec<ModelCaps>,
     pub video: Vec<u8>,
@@ -11,7 +16,7 @@ pub struct MockProvider {
 }
 impl MockProvider {
     pub fn new(video: Vec<u8>) -> Self {
-        Self {chat_responses:Mutex::new(Default::default()),audio_bytes:None,models:vec![ModelCaps::from_raw(json!({"id":"fixture/video","supported_durations":[2,4,8],"supported_resolutions":["1080p","720p"],"supported_aspect_ratios":["16:9"],"max_input_references":16,"pricing_skus":{"per-video-second":"0.01"}}),ModelKind::Video).expect("static fixture")],video,submissions:Mutex::new(vec![]),poll_status:"completed".into()}
+        Self {chat_responses:Mutex::new(Default::default()),video_responses:Mutex::new(Default::default()),video_polls:AtomicUsize::new(0),audio_bytes:None,models:vec![ModelCaps::from_raw(json!({"id":"fixture/video","supported_durations":[2,4,8],"supported_resolutions":["1080p","720p"],"supported_aspect_ratios":["16:9"],"max_input_references":16,"pricing_skus":{"per-video-second":"0.01"}}),ModelKind::Video).expect("static fixture")],video,submissions:Mutex::new(vec![]),poll_status:"completed".into()}
     }
 }
 #[async_trait]
@@ -79,6 +84,7 @@ impl ModelProvider for MockProvider {
         })
     }
     async fn poll_video(&self, id: &str) -> Result<RemoteStatus> {
+        self.video_polls.fetch_add(1, Ordering::SeqCst);
         Ok(RemoteStatus {
             id: id.into(),
             status: self.poll_status.clone(),
@@ -88,7 +94,12 @@ impl ModelProvider for MockProvider {
         })
     }
     async fn download_video(&self, _: &str, target: &Path) -> Result<()> {
-        nimo_core::fs::atomic_write(target, &self.video, false)
+        let response = self
+            .video_responses
+            .lock()
+            .map_err(|_| Error::new(10, "MOCK_LOCK", "Mock video lock poisoned"))?
+            .pop_front();
+        nimo_core::fs::atomic_write(target, response.as_deref().unwrap_or(&self.video), false)
     }
     async fn usage(&self, _: &str) -> Result<Value> {
         Ok(json!({"cost":"0.01"}))

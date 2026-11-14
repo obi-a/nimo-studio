@@ -10,7 +10,7 @@ use std::{
 pub fn safe_join(root: &Path, relative: impl AsRef<Path>) -> Result<PathBuf> {
     let relative = relative.as_ref();
     if relative.as_os_str().is_empty()
-        || relative.to_string_lossy().contains('\\')
+        || (!cfg!(windows) && relative.to_string_lossy().contains('\\'))
         || relative
             .components()
             .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
@@ -132,6 +132,39 @@ pub fn sorted_dirs(path: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_relative_paths_are_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = Path::new("scenes").join("SC001-arrival").join("scene.md");
+        assert_eq!(
+            safe_join(dir.path(), &native).unwrap(),
+            dir.path().canonicalize().unwrap().join(native)
+        );
+        #[cfg(windows)]
+        assert!(safe_join(dir.path(), r"scenes\SC001-arrival\scene.md").is_ok());
+        #[cfg(not(windows))]
+        assert!(safe_join(dir.path(), r"scenes\SC001-arrival\scene.md").is_err());
+    }
+    #[test]
+    fn native_separators_do_not_allow_traversal_or_rooted_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        for relative in ["", "..", "../outside", "scenes/../../outside", "/outside"] {
+            assert!(safe_join(dir.path(), relative).is_err(), "{relative}");
+        }
+        assert!(safe_join(dir.path(), Path::new("scenes").join("..").join("outside")).is_err());
+        #[cfg(windows)]
+        for relative in [
+            r"..\outside",
+            r"scenes\..\..\outside",
+            r"C:\outside",
+            r"C:outside",
+            r"\outside",
+            r"\\server\share\outside",
+            r"\\?\C:\outside",
+        ] {
+            assert!(safe_join(dir.path(), relative).is_err(), "{relative}");
+        }
+    }
     #[test]
     fn paths_and_immutable_writes() {
         let dir = tempfile::tempdir().unwrap();

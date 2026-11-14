@@ -100,6 +100,39 @@ fn json(out: &Output) -> Value {
     })
 }
 #[test]
+fn dry_run_and_resume_are_rejected_before_project_or_provider_access() {
+    let dir = tempfile::tempdir().unwrap();
+    for command in [
+        vec!["scene", "produce", "SC001"],
+        vec!["shot", "generate", "SC001-SH001"],
+    ] {
+        let mut args = command;
+        args.extend(["--dry-run", "--resume", "run-saved", "--json"]);
+        let out = run(dir.path(), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let value = json(&out);
+        assert_eq!(value["ok"], false);
+        assert!(
+            value["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--dry-run")
+        );
+        assert!(
+            value["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--resume")
+        );
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+#[test]
 fn scaffold_discover_validate_and_inspect() {
     let dir = tempfile::tempdir().unwrap();
     let out = run(

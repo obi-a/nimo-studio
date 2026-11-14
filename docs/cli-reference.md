@@ -21,6 +21,10 @@ Run `nimo --help` and `nimo <command> --help` for complete argument lists. Globa
 
 `--dry-run` performs no writes or paid calls. It uses local catalog caches, reports unknown estimates, and never refreshes models implicitly. Standalone `scene plan` takes `--budget-usd` and `--approve-spend` because planning inference may cost money.
 
+`--dry-run` and `--resume` cannot be combined: the CLI and production service reject the combination with exit 2 before recovery, provider polling, or filesystem writes.
+
+`scene plan --replace-draft` preserves shots with director-approved selections in `production/selected-takes.yaml`, as well as shots already marked approved in frontmatter. New suggestions remain available in the proposed plan files. The result lists `updated_files` and `preserved_shots`; `active_shots_updated` reflects whether an active shot file actually changed.
+
 For noninteractive spending, both a positive explicit `--budget-usd` and `--approve-spend` are required. Interactive runs show a quote and ask for specific capped approval. `--yes` cannot approve money, references, voices, or takes.
 
 Production supports model preferences, attempts, bounded parallelism, optional dialogue skipping, resume, and optional rendering. `--experimental-native-audio` explicitly opts into provider audio; approved actor voice identity and wording are not guaranteed. Controlled TTS is the default. Unsupported model controls or unverifiable pricing stop before submission.

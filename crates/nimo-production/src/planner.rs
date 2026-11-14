@@ -330,9 +330,15 @@ pub async fn plan(
         Ok(drafts) => drafts,
         Err(e) => return Err(failed(project, &mut run, e)),
     };
+    // Share the take-selection lock so approvals cannot race active draft replacements.
+    let _selection_lock = Lock::acquire(&safe_join(
+        &project.root,
+        format!(".nimo/state/selections-{id}.lock"),
+    )?)?;
     let current = Project::load(&project.root)?;
-    if serde_json::to_value(&current.scene(id)?.document)? != serde_json::to_value(&scene.document)?
-    {
+    let current_scene = current.scene(id)?;
+    let selected = media::selections(&current, current_scene)?;
+    if serde_json::to_value(&current_scene.document)? != serde_json::to_value(&scene.document)? {
         return Err(failed(
             project,
             &mut run,
@@ -344,6 +350,9 @@ pub async fn plan(
         ));
     }
     let mut paths = vec![];
+    let mut updated = vec![];
+    let mut preserved = vec![];
+    let initialize = scene.shots.is_empty() && current_scene.shots.is_empty();
     for (index, draft) in drafts.into_iter().enumerate() {
         let order = (index + 1) as u32;
         let shot_id = format!("{id}-SH{order:03}");
@@ -370,28 +379,39 @@ pub async fn plan(
             .join(format!("production/plans/{run_id}/SH{order:03}.md"));
         nimo_core::fs::atomic_write(&safe_join(&project.root, &proposed)?, &bytes, false)?;
         paths.push(proposed);
-        let existing = scene.shots.iter().find(|s| s.metadata.id == shot_id);
-        if scene.shots.is_empty()
-            || (options.replace_draft
-                && existing.is_none_or(|s| {
-                    ["draft", "planned", "proposed"].contains(&s.metadata.status.as_str())
-                        && s.metadata.approved_take.is_none()
-                }))
+        let existing = current_scene
+            .shots
+            .iter()
+            .find(|s| s.metadata.id == shot_id);
+        let pinned = selected
+            .selections
+            .get(&shot_id)
+            .is_some_and(|s| s.status == "approved");
+        if !pinned
+            && (initialize
+                || (options.replace_draft
+                    && existing.is_none_or(|s| {
+                        ["draft", "planned", "proposed"].contains(&s.metadata.status.as_str())
+                            && s.metadata.approved_take.is_none()
+                    })))
         {
             let active = existing
                 .map(|s| s.path.clone())
                 .unwrap_or_else(|| scene.directory.join(format!("shots/SH{order:03}.md")));
             nimo_core::fs::atomic_write(
-                &safe_join(&project.root, active)?,
+                &safe_join(&project.root, &active)?,
                 &bytes,
                 existing.is_some(),
             )?;
+            updated.push(active);
+        } else if existing.is_some() || pinned {
+            preserved.push(shot_id);
         }
     }
     run.jobs[0].state = "completed".into();
     state(project, &mut run, "completed")?;
     Ok(
-        json!({"run_id":run_id,"proposed_files":paths,"ledger":run.ledger,"approved_screenplay_changed":false,"active_shots_updated":scene.shots.is_empty() || options.replace_draft}),
+        json!({"run_id":run_id,"proposed_files":paths,"ledger":run.ledger,"approved_screenplay_changed":false,"active_shots_updated":!updated.is_empty(),"updated_files":updated,"preserved_shots":preserved}),
     )
 }
 
