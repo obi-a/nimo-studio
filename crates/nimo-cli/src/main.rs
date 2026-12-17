@@ -64,6 +64,9 @@ enum Commands {
     Refs(RefsCommand),
     #[command(subcommand)]
     Voice(VoiceCommand),
+    /// Import and review exact dialogue prepared outside Nimo.
+    #[command(subcommand)]
+    Performance(PerformanceCommand),
     Doctor,
     #[command(subcommand)]
     Demo(DemoCommand),
@@ -116,6 +119,14 @@ enum InspectCommand {
 }
 #[derive(Debug, Subcommand)]
 enum SceneCommand {
+    /// Show camera layouts and optionally measure selected takes locally.
+    Spatial {
+        id: String,
+        #[arg(long)]
+        shot: Option<String>,
+        #[arg(long)]
+        check: bool,
+    },
     Produce {
         id: String,
         #[command(flatten)]
@@ -204,6 +215,10 @@ enum ModelsCommand {
     },
     Show {
         model_id: String,
+        #[arg(long,value_parser=["text","image","video","speech"],requires="refresh")]
+        kind: Option<String>,
+        #[arg(long, requires = "kind")]
+        refresh: bool,
     },
 }
 #[derive(Debug, Subcommand)]
@@ -225,10 +240,44 @@ enum TakeCommand {
         #[arg(long)]
         confirm: bool,
     },
+    Review {
+        shot_id: String,
+        take_id: String,
+        #[arg(long,value_parser=["pass","fail","uncertain","not_applicable"],default_value="uncertain")]
+        words: String,
+        #[arg(long,value_parser=["pass","fail","uncertain","not_applicable"],default_value="uncertain")]
+        speaker: String,
+        #[arg(long,value_parser=["pass","fail","uncertain","not_applicable"],default_value="uncertain")]
+        voice: String,
+        #[arg(long,value_parser=["pass","fail","uncertain","not_applicable"],default_value="uncertain")]
+        appearance: String,
+        #[arg(long,value_parser=["pass","fail","uncertain","not_applicable"],default_value="uncertain")]
+        geography: String,
+        #[arg(long,value_parser=["pass","fail","uncertain","not_applicable"],default_value="uncertain")]
+        mouth_movement: String,
+        #[arg(long, default_value = "")]
+        notes: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    Reviews {
+        shot_id: String,
+        take_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum RefsCommand {
+    Runs,
+    /// Register an already downloaded image without submitting a new request.
+    Recover {
+        run_id: String,
+    },
+    Generate(workflow::ReferenceArgs),
+    Pending,
+    Inspect {
+        asset_id: String,
+    },
     Import {
         file: PathBuf,
         #[arg(long,value_parser=["character","vehicle","location"])]
@@ -260,7 +309,58 @@ enum RefsCommand {
     },
 }
 #[derive(Debug, Subcommand)]
+enum PerformanceCommand {
+    Import {
+        shot_id: String,
+        file: PathBuf,
+        #[arg(long)]
+        turn: usize,
+        #[arg(long,default_value="unknown",value_parser=["unknown","original-fiction","licensed","consented"])]
+        rights: String,
+    },
+    List {
+        shot_id: Option<String>,
+        #[arg(long)]
+        pending: bool,
+    },
+    Inspect {
+        asset_id: String,
+    },
+    /// Confirms review of exact words, speaker, voice identity and performance.
+    Approve {
+        asset_id: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+#[derive(Debug, Subcommand)]
 enum VoiceCommand {
+    Import {
+        character_id: String,
+        file: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value = "external")]
+        provider: String,
+        #[arg(long = "voice")]
+        voice_id: Option<String>,
+        #[arg(long, default_value = "unknown", value_parser = ["unknown", "original-fiction", "licensed", "consented"])]
+        rights: String,
+        #[arg(long)]
+        transcript: Option<String>,
+    },
+    List {
+        character_id: Option<String>,
+    },
+    Pending,
+    Inspect {
+        asset_id: String,
+    },
+    Approve {
+        asset_id: String,
+        #[arg(long)]
+        confirm: bool,
+    },
     Show {
         character_id: String,
     },
@@ -303,7 +403,7 @@ fn scene_status(project: &Project, scene: &nimo_core::Scene) -> Result<Value> {
     let mut selections = vec![];
     for (shot, selection) in &selected.selections {
         let take = nimo_core::media::take(project, scene, &selection.take_id)?;
-        let path = nimo_core::fs::safe_join(&project.root, &take.path)?;
+        let path = nimo_core::storage::resolve(project, &take.path)?;
         selections.push(json!({"shot_id":shot,"selection":selection,"media_path":take.path,"fixture":take.fixture,"local_media_available":path.is_file(),"hash_matches":path.is_file() && nimo_core::fs::hash(&path)? == take.sha256}));
     }
     let compiled = nimo_core::fs::safe_join(&project.root, scene.directory.join("compiled"))?;
@@ -378,7 +478,21 @@ async fn execute(cli: &Cli) -> Result<Value> {
                     let provider = nimo_provider::openrouter::OpenRouter::from_env()?;
                     nimo_provider::catalog(&provider, &p, kind.parse()?, *refresh).await
                 }
-                ModelsCommand::Show { model_id } => {
+                ModelsCommand::Show {
+                    model_id,
+                    kind,
+                    refresh,
+                } => {
+                    if *refresh {
+                        let provider = nimo_provider::openrouter::OpenRouter::from_env()?;
+                        return nimo_provider::refresh_model(
+                            &provider,
+                            &p,
+                            kind.as_deref().expect("clap requires kind").parse()?,
+                            model_id,
+                        )
+                        .await;
+                    }
                     for kind in ["text", "video", "image", "speech"] {
                         let path = nimo_core::fs::safe_join(
                             &p.root,
@@ -403,7 +517,31 @@ async fn execute(cli: &Cli) -> Result<Value> {
                 }
             }
         }
-        Some(Commands::Doctor) => Ok(nimo_media::doctor(&nimo_media::Ffmpeg::default())),
+        Some(Commands::Doctor) => {
+            let mut report = nimo_media::doctor(&nimo_media::Ffmpeg::default());
+            report["live_provider_verified"] = json!(false);
+            report["cloud_storage_required"] = json!(false);
+            if let Ok(project) = open(cli) {
+                report["storage"] = nimo_core::storage::readiness(&project);
+                report["model_caches"] = json!({});
+                for kind in ["text", "image", "video", "speech"] {
+                    report["model_caches"][kind] = json!(
+                        nimo_core::fs::safe_join(
+                            &project.root,
+                            format!(".nimo/cache/models-{kind}.json")
+                        )
+                        .is_ok_and(|path| path.is_file())
+                    );
+                }
+                report["delivery"] = match workflow::stager(&project, false) {
+                    Ok(delivery) => {
+                        json!({"description":delivery.description(),"video_reference_transport_verified":false,"video_input_contract":"OpenRouter inline image data URLs or explicitly configured S3 HTTPS URLs; live acceptance pending"})
+                    }
+                    Err(error) => json!({"code":error.code,"message":error.message}),
+                };
+            }
+            Ok(report)
+        }
         Some(Commands::Demo(DemoCommand::Render { scene_id, output })) => {
             render_output(nimo_media::demo(
                 &nimo_media::Ffmpeg::default(),
@@ -415,6 +553,38 @@ async fn execute(cli: &Cli) -> Result<Value> {
         Some(Commands::Take(command)) => {
             let p = open(cli)?;
             match command {
+                TakeCommand::Review {
+                    shot_id,
+                    take_id,
+                    words,
+                    speaker,
+                    voice,
+                    appearance,
+                    geography,
+                    mouth_movement,
+                    notes,
+                    confirm,
+                } => Ok(serde_json::to_value(nimo_core::media::record_review(
+                    &p,
+                    shot_id,
+                    take_id,
+                    [
+                        ("words", words),
+                        ("speaker", speaker),
+                        ("voice", voice),
+                        ("appearance", appearance),
+                        ("geography", geography),
+                        ("mouth_movement", mouth_movement),
+                    ]
+                    .into_iter()
+                    .map(|(key, value)| (key.to_owned(), value.clone()))
+                    .collect(),
+                    notes,
+                    *confirm,
+                )?)?),
+                TakeCommand::Reviews { shot_id, take_id } => {
+                    Ok(json!(nimo_core::media::reviews(&p, shot_id, take_id)?))
+                }
                 TakeCommand::List { shot_id } => {
                     let (scene, _) = p.shot(shot_id)?;
                     Ok(json!(
@@ -445,6 +615,18 @@ async fn execute(cli: &Cli) -> Result<Value> {
         Some(Commands::Refs(command)) => {
             let p = open(cli)?;
             match command {
+                RefsCommand::Runs => Ok(json!(nimo_production::references::runs(&p)?)),
+                RefsCommand::Recover { run_id } => nimo_production::references::recover(&p, run_id),
+                RefsCommand::Generate(args) => {
+                    workflow::generate_reference(&p, args, cli.json).await
+                }
+                RefsCommand::Pending => nimo_assets::pending(&p),
+                RefsCommand::Inspect { asset_id } => {
+                    let (entity, asset) = nimo_assets::find(&p, asset_id)?;
+                    Ok(
+                        json!({"entity":entity,"path":nimo_assets::asset_path(&p,&entity,&asset)?,"verified":nimo_assets::verify(&p,&entity,&asset).is_ok(),"asset":asset}),
+                    )
+                }
                 RefsCommand::Import {
                     file,
                     entity_type,
@@ -481,9 +663,81 @@ async fn execute(cli: &Cli) -> Result<Value> {
                 }
             }
         }
+        Some(Commands::Performance(command)) => {
+            let p = open(cli)?;
+            match command {
+                PerformanceCommand::Import {
+                    shot_id,
+                    file,
+                    turn,
+                    rights,
+                } => Ok(serde_json::to_value(nimo_assets::performances::import(
+                    &p, shot_id, *turn, file, rights, false,
+                )?)?),
+                PerformanceCommand::List { shot_id, pending } => Ok(serde_json::to_value(
+                    nimo_assets::performances::list(&p, shot_id.as_deref(), *pending)?,
+                )?),
+                PerformanceCommand::Inspect { asset_id } => {
+                    let record = nimo_assets::performances::find(&p, asset_id)?;
+                    nimo_assets::performances::verify(&p, &record)?;
+                    Ok(
+                        json!({"path":nimo_core::storage::resolve(&p,&record.path)?,"verified":true,"performance":record}),
+                    )
+                }
+                PerformanceCommand::Approve { asset_id, confirm } => {
+                    Ok(serde_json::to_value(nimo_assets::performances::approve(
+                        &p,
+                        asset_id,
+                        nimo_assets::Actor::Director,
+                        *confirm,
+                    )?)?)
+                }
+            }
+        }
         Some(Commands::Voice(command)) => {
             let p = open(cli)?;
             match command {
+                VoiceCommand::Import {
+                    character_id,
+                    file,
+                    model,
+                    provider,
+                    voice_id,
+                    rights,
+                    transcript,
+                } => Ok(serde_json::to_value(nimo_assets::voices::import(
+                    &p,
+                    character_id,
+                    nimo_assets::voices::ImportOptions {
+                        file: file.as_deref(),
+                        model: model.as_deref(),
+                        provider,
+                        voice_id: voice_id.as_deref(),
+                        rights,
+                        transcript: transcript.as_deref(),
+                        fixture: false,
+                    },
+                )?)?),
+                VoiceCommand::List { character_id } => Ok(serde_json::to_value(
+                    nimo_assets::voices::list(&p, character_id.as_deref(), false)?,
+                )?),
+                VoiceCommand::Pending => Ok(serde_json::to_value(nimo_assets::voices::list(
+                    &p, None, true,
+                )?)?),
+                VoiceCommand::Inspect { asset_id } => {
+                    let voice = nimo_assets::voices::find(&p, asset_id)?;
+                    Ok(
+                        json!({"verified":nimo_assets::voices::verify(&p,&voice).is_ok(),"voice":voice}),
+                    )
+                }
+                VoiceCommand::Approve { asset_id, confirm } => {
+                    Ok(serde_json::to_value(nimo_assets::voices::approve(
+                        &p,
+                        asset_id,
+                        nimo_assets::Actor::Director,
+                        *confirm,
+                    )?)?)
+                }
                 VoiceCommand::Show { character_id } => {
                     Ok(serde_json::to_value(nimo_assets::voice(&p, character_id)?)?)
                 }
@@ -571,6 +825,13 @@ async fn execute(cli: &Cli) -> Result<Value> {
         Some(Commands::Scene(command)) => {
             let p = open(cli)?;
             match command {
+                SceneCommand::Spatial { id, shot, check } => nimo_production::spatial::inspect(
+                    &p,
+                    id,
+                    shot.as_deref(),
+                    *check,
+                    &nimo_media::Ffmpeg::default(),
+                ),
                 SceneCommand::Produce { id, options } => {
                     production_output(workflow::produce(&p, id, options, cli.json, None).await?)
                 }

@@ -1,6 +1,8 @@
 //! Bounded production orchestration and recoverable operation ledgers.
 pub mod ledger;
 pub mod planner;
+pub mod references;
+pub mod spatial;
 use ledger::Ledger;
 use nimo_assets::{Preflight, ResolvedReference};
 use nimo_core::{
@@ -11,7 +13,8 @@ use nimo_core::{
 };
 use nimo_media::{Ffmpeg, MediaEngine, RenderOptions, RenderReport};
 use nimo_provider::{
-    ModelCaps, ModelKind, ModelProvider, SpeechRequest, VideoRequest, staging::AssetStager,
+    ModelCaps, ModelKind, ModelProvider, SpeechRequest, VideoRequest,
+    staging::{AssetStager, StagingInput},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,6 +22,7 @@ use std::{fs, path::PathBuf, time::Duration};
 
 #[derive(Debug, Clone, Default)]
 pub struct ProduceOptions {
+    pub generation_duration: Option<u32>,
     pub experimental_native_audio: bool,
     pub authorized_asset_hashes: Option<Vec<String>>,
     pub authorized_plan_hash: Option<String>,
@@ -39,6 +43,8 @@ pub struct ProduceOptions {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlannedAudio {
+    #[serde(default)]
+    pub performance: Option<nimo_assets::performances::Performance>,
     pub speaker: String,
     pub request: SpeechRequest,
     pub maximum: Usd,
@@ -46,6 +52,12 @@ pub struct PlannedAudio {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlannedShot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial: Option<nimo_core::spatial::ShotLayout>,
+    #[serde(default)]
+    pub transmitted_references: Vec<String>,
+    #[serde(default)]
+    pub editorial_duration: f64,
     #[serde(default)]
     pub input_mode: String,
     #[serde(default)]
@@ -89,6 +101,8 @@ pub struct Job {
     pub take_id: String,
     pub request_hash: String,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub error_context: Value,
     pub audio: Vec<AudioTrack>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,7 +139,11 @@ fn cached_models(project: &Project, kind: ModelKind) -> Result<Vec<ModelCaps>> {
         .map_err(|_| Error::new(2, "INVALID_MODEL_CACHE", "Invalid model catalog cache"))
 }
 fn dependencies(project: &Project, id: &str, options: &ProduceOptions) -> Result<Preflight> {
-    let mut report = nimo_assets::preflight(project, id)?;
+    let mut report = if options.experimental_native_audio && !options.skip_dialogue {
+        nimo_assets::preflight_native_audio_review(project, id)?
+    } else {
+        nimo_assets::preflight_with_skipped_dialogue(project, id, options.skip_dialogue)?
+    };
     if let Some(shot) = &options.only_shot {
         project.shot(shot)?;
         report.shots.retain(|s| s.shot_id == *shot);
@@ -139,15 +157,45 @@ fn dependencies(project: &Project, id: &str, options: &ProduceOptions) -> Result
     report.ready = report.blockers.is_empty();
     Ok(report)
 }
+fn supplied_references(references: &[ResolvedReference], frames: bool) -> Vec<&ResolvedReference> {
+    let mut seen = std::collections::BTreeSet::new();
+    references
+        .iter()
+        .filter(|reference| {
+            if frames {
+                ["first-frame", "last-frame"].contains(&reference.asset.role.as_str())
+            } else {
+                seen.insert((&reference.asset.sha256, &reference.asset.mime))
+            }
+        })
+        .collect()
+}
 fn prompt(project: &Project, scene: &Scene, shot: &Document<ShotMeta>) -> Result<String> {
     let mut text = format!(
-        "Create the following shot without changing established identities or dialogue.\nScene: {}\n{}\nShot {}: {}\n{}\n",
+        "Generate exactly ONE continuous shot, without cuts, montage, or actions from other shots. Preserve the approved identities and the dialogue assigned to this shot only.\nScene title (context only): {}\nShot {}: {}\nOn-camera characters: {}\nShot location: {}\nShot direction:\n{}\n",
         scene.document.metadata.title,
-        scene.document.body,
         shot.metadata.id,
         shot.metadata.title,
+        if shot.metadata.characters.is_empty() {
+            "none; do not show people, faces, or a character's point of view".into()
+        } else {
+            shot.metadata.characters.join(", ")
+        },
+        shot.metadata
+            .location
+            .as_deref()
+            .unwrap_or("as specified in this shot's direction"),
         shot.body
     );
+    if let Some(time) = scene
+        .document
+        .metadata
+        .extra
+        .get("time_of_day")
+        .and_then(Value::as_str)
+    {
+        text.push_str(&format!("\nTime of day: {time}\n"));
+    }
     for entity in shot
         .metadata
         .characters
@@ -160,6 +208,9 @@ fn prompt(project: &Project, scene: &Scene, shot: &Document<ShotMeta>) -> Result
             "\n{}\n{}",
             e.document.metadata.title, e.document.body
         ));
+    }
+    if let Some(layout) = nimo_core::spatial::resolve(project, scene, &shot.metadata)? {
+        text.push_str(&layout.direction());
     }
     for turn in &shot.metadata.dialogue {
         text.push_str(&format!(
@@ -174,6 +225,7 @@ fn prompt(project: &Project, scene: &Scene, shot: &Document<ShotMeta>) -> Result
     if style.is_file() {
         text.push_str(&fs::read_to_string(style)?);
     }
+    text.push_str("\nScope lock: canon and style descriptions constrain the listed shot subjects; they do not add people, locations, dialogue, or actions. Remain in this shot's location and framing for the entire clip.\n");
     if text.len() > 65536 {
         return Err(Error::new(
             4,
@@ -191,6 +243,13 @@ pub async fn quote(
     stager: &dyn AssetStager,
     engine: &Ffmpeg,
 ) -> Result<Quote> {
+    if options.experimental_native_audio && options.skip_dialogue {
+        return Err(Error::new(
+            2,
+            "CONFLICTING_AUDIO_MODES",
+            "Choose provider-native audio review or skipped dialogue explicitly",
+        ));
+    }
     let preflight = dependencies(project, id, options)?;
     if options.qc_model.is_some() {
         return Err(Error::new(
@@ -242,7 +301,7 @@ pub async fn quote(
         result.blockers.push(json!({"code":"FFMPEG_MISSING","message":"Install FFmpeg and ffprobe; run nimo doctor"}));
     }
     if options.experimental_native_audio {
-        result.data_egress.push("Experimental native audio can vary approved actor voices and exact wording; human listening review is required".into());
+        result.data_egress.push("Explicit native-audio review uses provider-generated voices instead of custom voice assignments. Voice identity, exact wording and lip sync require human review; custom voice approvals remain unchanged.".into());
     }
     if !result.blockers.is_empty() {
         return Ok(result);
@@ -283,15 +342,28 @@ pub async fn quote(
     let mut speech_models = None;
     for resolved in &preflight.shots {
         let (_, shot) = project.shot(&resolved.shot_id)?;
-        let duration = shot.metadata.duration_seconds as u32;
-        if f64::from(duration) != shot.metadata.duration_seconds {
+        let duration = options
+            .generation_duration
+            .unwrap_or(shot.metadata.duration_seconds as u32);
+        if duration == 0
+            || f64::from(duration) < shot.metadata.duration_seconds
+            || (options.generation_duration.is_none()
+                && f64::from(duration) != shot.metadata.duration_seconds)
+        {
             result.blockers.push(json!({"code":"MODEL_DURATION_UNSUPPORTED","shot_id":resolved.shot_id,"message":"Provider requires integral seconds"}));
+            continue;
+        }
+        if options.experimental_native_audio
+            && f64::from(duration) != shot.metadata.duration_seconds
+        {
+            result.blockers.push(json!({"code":"NATIVE_AUDIO_TRIM_UNVERIFIED","shot_id":resolved.shot_id,"message":"Use the exact editorial duration for native speech; automatic trimming cannot verify spoken-word coverage"}));
             continue;
         }
         let frame_only = resolved
             .references
             .iter()
             .any(|r| ["first-frame", "last-frame"].contains(&r.asset.role.as_str()));
+        let supplied = supplied_references(&resolved.references, frame_only);
         for role in ["first-frame", "last-frame"] {
             if resolved
                 .references
@@ -307,10 +379,7 @@ pub async fn quote(
             .iter()
             .filter(|m| preferred.is_none_or(|id| m.id == id))
             .filter(|m| {
-                !options.experimental_native_audio
-                    || options.skip_dialogue
-                    || !shot.metadata.has_dialogue()
-                    || m.generate_audio
+                !options.experimental_native_audio || options.skip_dialogue || m.generate_audio
             })
             .filter(|m| {
                 if frame_only {
@@ -321,25 +390,94 @@ pub async fn quote(
                         .all(|r| m.frame_types.contains(&r.asset.role.replace('-', "_")))
                 } else {
                     resolved.references.is_empty()
-                        || m.reference_limit
-                            .is_some_and(|n| n >= resolved.references.len())
+                        || m.reference_limit.is_some_and(|n| n >= supplied.len())
                 }
             })
             .filter_map(|m| {
-                m.quote_video(duration, &resolution, &project.config.defaults.aspect_ratio)
-                    .ok()
-                    .map(|cost| (cost, m))
+                m.quote_video_with_inputs(
+                    duration,
+                    &resolution,
+                    &project.config.defaults.aspect_ratio,
+                    supplied.len(),
+                )
+                .ok()
+                .map(|cost| (cost, m))
             })
             .collect::<Vec<_>>();
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
-        let Some((maximum, model)) = candidates.first().copied() else {
+        let Some((_, selected_model)) = candidates.first().copied() else {
             result.blockers.push(json!({"code":"MODEL_OR_PRICING_UNSUPPORTED","shot_id":resolved.shot_id,"message":"No compatible model with verified bounded pricing; inspect models show"}));
             continue;
         };
-        if !resolved.references.is_empty() && !stager.available() {
+        let model = if options.dry_run {
+            selected_model.clone()
+        } else {
+            match provider.bounded_model(selected_model).await {
+                Ok(model) => model,
+                Err(error) => {
+                    result.blockers.push(json!({"code":error.code,"shot_id":resolved.shot_id,"message":error.message}));
+                    continue;
+                }
+            }
+        };
+        if !provider.fixture()
+            && model.supports_inline_video_images()
+            && model.raw["nimo_video_endpoint_bound"].is_null()
+        {
+            result.blockers.push(json!({"code":"PRICING_BOUND_UNVERIFIED","shot_id":resolved.shot_id,"message":"Refresh this model's endpoint bounds explicitly with models show MODEL --kind video --refresh"}));
+            continue;
+        }
+        let maximum = model.quote_video_with_inputs(
+            duration,
+            &resolution,
+            &project.config.defaults.aspect_ratio,
+            supplied.len(),
+        )?;
+        if !resolved.references.is_empty() && !stager.supports(&model) {
             result
                 .blockers
-                .push(json!({"code":"ASSET_STAGING_UNAVAILABLE","shot_id":resolved.shot_id}));
+                .push(json!({"code":"ASSET_STAGING_UNAVAILABLE","shot_id":resolved.shot_id,"message":"Selected delivery does not have a verified input contract for this model; local storage remains available"}));
+            continue;
+        }
+        let shot_prompt = if options.skip_dialogue {
+            format!(
+                "VISUAL-ONLY SILENT TEST: no speech or dialogue audio. Preserve character, wardrobe and set. The script is retained for a later dialogue version.\n{}",
+                prompt(project, scene, shot)?
+            )
+        } else if options.experimental_native_audio {
+            format!(
+                "PROVIDER-NATIVE AUDIO REVIEW: generate ambient sound and provider-chosen character voices. Speak only the exact dialogue assigned to this shot, exactly once, by its named speaker. For a shot with no assigned dialogue, use ambience only and no spoken words. Custom voice assignments are not used.\n{}",
+                prompt(project, scene, shot)?
+            )
+        } else {
+            prompt(project, scene, shot)?
+        };
+        let native_audio = options.experimental_native_audio && !options.skip_dialogue;
+        let request_bytes = serde_json::to_vec(&VideoRequest {
+            model: model.id.clone(),
+            prompt: shot_prompt.clone(),
+            duration,
+            resolution: resolution.clone(),
+            aspect_ratio: project.config.defaults.aspect_ratio.clone(),
+            generate_audio: native_audio,
+            frame_images: vec![],
+            input_references: vec![],
+        })?
+        .len();
+        let inputs = supplied
+            .iter()
+            .map(|reference| {
+                Ok(StagingInput {
+                    path: nimo_assets::asset_path(project, &reference.entity, &reference.asset)?,
+                    sha256: reference.asset.sha256.clone(),
+                    mime: reference.asset.mime.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let Err(error) = stager.preflight(&model, &inputs, request_bytes) {
+            result.blockers.push(
+                json!({"code":error.code,"shot_id":resolved.shot_id,"message":error.message}),
+            );
             continue;
         }
         if frame_only
@@ -357,9 +495,7 @@ pub async fn quote(
 
         if !resolved.references.is_empty()
             && !frame_only
-            && model
-                .reference_limit
-                .is_none_or(|n| n < resolved.references.len())
+            && model.reference_limit.is_none_or(|n| n < supplied.len())
         {
             result.blockers.push(json!({"code":"REFERENCE_MODE_UNSUPPORTED","shot_id":resolved.shot_id,"message":"Reference capacity is unknown or inadequate; approve a composite first frame or choose another model"}));
             continue;
@@ -369,14 +505,53 @@ pub async fn quote(
             && !options.experimental_native_audio
             && !shot.metadata.dialogue.is_empty()
         {
-            if speech_models.is_none() {
-                speech_models = Some(if options.dry_run {
-                    cached_models(project, ModelKind::Speech)?
-                } else {
-                    provider.list_models(ModelKind::Speech).await?
-                });
-            }
-            for turn in &shot.metadata.dialogue {
+            let mut cursor = 0.0;
+            for (index, turn) in shot.metadata.dialogue.iter().enumerate() {
+                if let Some(performance) = nimo_assets::performances::approved_for_turn(
+                    project,
+                    &shot.metadata.id,
+                    index + 1,
+                )? {
+                    if performance.fixture && !provider.fixture() {
+                        return Err(Error::new(
+                            4,
+                            "FIXTURE_PERFORMANCE",
+                            "Fixture recordings cannot establish production dialogue",
+                        ));
+                    }
+                    let offset = turn.offset_seconds.unwrap_or(cursor);
+                    if offset + performance.duration_seconds > shot.metadata.duration_seconds {
+                        return Err(Error::new(
+                            4,
+                            "DIALOGUE_TIMING_OVERFLOW",
+                            "Recorded dialogue exceeds the editorial shot duration",
+                        ));
+                    }
+                    cursor = offset + performance.duration_seconds;
+                    audio.push(PlannedAudio {
+                        speaker: turn.speaker.clone(),
+                        request: SpeechRequest {
+                            model: "external-recording".into(),
+                            input: turn.text.clone(),
+                            voice: None,
+                            instructions: None,
+                            response_format: "source".into(),
+                            input_references: vec![],
+                            provider: json!({}),
+                        },
+                        maximum: Usd(0),
+                        offset_seconds: turn.offset_seconds,
+                        performance: Some(performance),
+                    });
+                    continue;
+                }
+                if speech_models.is_none() {
+                    speech_models = Some(if options.dry_run {
+                        cached_models(project, ModelKind::Speech)?
+                    } else {
+                        provider.list_models(ModelKind::Speech).await?
+                    });
+                }
                 let voice = resolved
                     .voices
                     .iter()
@@ -432,6 +607,7 @@ pub async fn quote(
                     provider: json!({}),
                 };
                 audio.push(PlannedAudio {
+                    performance: None,
                     speaker: turn.speaker.clone(),
                     maximum: provider
                         .bounded_model(model)
@@ -451,6 +627,9 @@ pub async fn quote(
                 .times(u64::from(result.max_attempts))?,
         )?;
         result.shots.push(PlannedShot {
+            spatial: resolved.spatial.clone(),
+            transmitted_references: supplied.iter().map(|r| r.asset.id.clone()).collect(),
+            editorial_duration: shot.metadata.duration_seconds,
             input_mode: if frame_only {
                 "frames"
             } else if resolved.references.is_empty() {
@@ -459,13 +638,11 @@ pub async fn quote(
                 "references"
             }
             .into(),
-            native_audio: options.experimental_native_audio
-                && !options.skip_dialogue
-                && shot.metadata.has_dialogue(),
+            native_audio,
             voice_targets: resolved.voices.clone(),
             shot_id: resolved.shot_id.clone(),
             model: model.clone(),
-            prompt: prompt(project, scene, shot)?,
+            prompt: shot_prompt,
             duration,
             resolution: resolution.clone(),
             references: resolved.references.clone(),
@@ -478,7 +655,7 @@ pub async fn quote(
     }
     // Include creative inputs and approval snapshots, excluding transport URLs and volatile quote timestamps.
     result.plan_hash = hash_bytes(&serde_json::to_vec(
-        &json!({"project":project.config,"scene":scene,"shots":result.shots,"attempts":result.max_attempts,"cap":result.budget_usd}),
+        &json!({"project":project.config,"scene":scene,"shots":result.shots,"attempts":result.max_attempts,"cap":result.budget_usd,"delivery":stager.description(),"media_root":nimo_core::storage::root(project)?}),
     )?);
     Ok(result)
 }
@@ -539,21 +716,63 @@ fn state(project: &Project, run: &mut Run, next: &str) -> Result<()> {
     run.state = next.into();
     persist(project, run)
 }
+fn uncertain_video_jobs(run: &Run) -> impl Iterator<Item = &Job> {
+    run.jobs
+        .iter()
+        .filter(|job| job.kind == "video" && job.state == "submission_uncertain")
+}
+
+fn unresolved_video_error(run: &Run) -> Option<Error> {
+    let first = uncertain_video_jobs(run).next()?;
+    let shots = uncertain_video_jobs(run)
+        .map(|job| job.shot_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(Error::new(
+        5,
+        "SUBMISSION_UNCERTAIN",
+        format!("No acknowledged video job ID for {shots}. Reservations remain held. Check provider activity before purchasing replacements."),
+    ).context(first.error_context.clone()))
+}
+
 fn failed(project: &Project, run: &mut Run, error: Error) -> Error {
     run.state = if error.code == "CANCELLED" {
         "cancelled"
-    } else if error.code == "SUBMISSION_UNCERTAIN" {
+    } else if error.code == "SUBMISSION_UNCERTAIN" || error.context["submission_uncertain"] == true
+    {
         "submission_uncertain"
     } else {
         "partial"
     }
     .into();
-    run.warnings
-        .push(format!("{}: {}", error.code, error.message));
+    let warning = format!("{}: {}", error.code, error.message);
+    if !run.warnings.contains(&warning) {
+        run.warnings.push(warning);
+    }
     let _ = persist(project, run);
-    error.context(
-        json!({"run_id":run.run_id,"state":run.state,"ledger":run.ledger,"warnings":run.warnings}),
-    )
+    let provider_error = error.context.clone();
+    let mut context = json!({
+        "run_id": run.run_id, "state": run.state, "ledger": run.ledger,
+        "warnings": run.warnings, "provider_error": provider_error,
+    });
+    if let Some(first) = uncertain_video_jobs(run).next() {
+        context["job_id"] = json!(first.id);
+        context["shot_id"] = json!(first.shot_id);
+        context["uncertain_shots"] = json!(
+            uncertain_video_jobs(run)
+                .map(|job| &job.shot_id)
+                .collect::<Vec<_>>()
+        );
+        context["completed_shots"] = json!(
+            run.jobs
+                .iter()
+                .filter(|job| job.kind == "video" && job.state == "completed")
+                .map(|job| &job.shot_id)
+                .collect::<Vec<_>>()
+        );
+        context["review_path"] = json!(run.render.as_ref().map(|report| &report.path));
+    }
+    error.context(context)
 }
 
 pub async fn produce(
@@ -701,9 +920,33 @@ async fn execute_run(
                 let mut cursor = 0.0;
                 for track in &plan.audio {
                     check_cancel(project, run)?;
+                    if let Some(performance) = &track.performance {
+                        nimo_assets::performances::verify(project, performance)?;
+                        let offset = track.offset_seconds.unwrap_or(cursor);
+                        if offset + performance.duration_seconds > shot.metadata.duration_seconds {
+                            return Err(Error::new(
+                                4,
+                                "DIALOGUE_TIMING_OVERFLOW",
+                                "Recorded dialogue exceeds the editorial shot duration",
+                            ));
+                        }
+                        cursor = offset + performance.duration_seconds;
+                        audio.push(AudioTrack {
+                            path: performance.path.clone(),
+                            sha256: performance.sha256.clone(),
+                            speaker: performance.speaker.clone(),
+                            transcript: performance.transcript.clone(),
+                            offset_seconds: offset,
+                            fixture: performance.fixture,
+                        });
+                        continue;
+                    }
                     let operation = run.ledger.reserve("speech", track.maximum)?;
                     let job_id = format!("job-{}", uuid::Uuid::new_v4());
-                    let relative = scene.directory.join(format!("audio/{job_id}.mp3"));
+                    let relative = PathBuf::from(format!(
+                        "media/audio/{}/{job_id}.mp3",
+                        scene.document.metadata.id
+                    ));
                     run.jobs.push(Job {
                         id: job_id.clone(),
                         kind: "speech".into(),
@@ -717,6 +960,7 @@ async fn execute_run(
                         take_id: String::new(),
                         request_hash: hash_bytes(&serde_json::to_vec(&track.request)?),
                         error: None,
+                        error_context: Value::Null,
                         audio: vec![],
                     });
                     persist(project, run)?;
@@ -732,7 +976,7 @@ async fn execute_run(
                             "Requested MP3 but provider returned a different format; no PCM format is guessed",
                         ));
                     }
-                    let path = safe_join(&project.root, &relative)?;
+                    let path = nimo_core::storage::resolve(project, &relative)?;
                     nimo_core::fs::atomic_write(&path, &response.bytes, false)?;
                     let offset = track.offset_seconds.unwrap_or(cursor);
                     let duration = audio_duration(engine, &path)?;
@@ -767,7 +1011,9 @@ async fn execute_run(
                 }
             }
             state(project, run, "generating_video")?;
-            pending.push(submit(project, run, plan, audio, 1, provider, stager).await?);
+            if let Some(index) = submit(project, run, plan, audio, 1, provider, stager).await? {
+                pending.push(index);
+            }
         }
         for index in pending {
             complete(project, run, index, provider, engine).await?;
@@ -788,7 +1034,7 @@ async fn execute_run(
             {
                 state(project, run, "retrying")?;
                 let previous = run.jobs[index].clone();
-                index = submit(
+                let Some(next) = submit(
                     project,
                     run,
                     plan,
@@ -797,18 +1043,32 @@ async fn execute_run(
                     provider,
                     stager,
                 )
-                .await?;
+                .await?
+                else {
+                    // An uncertain retry must never trigger another purchase for this shot.
+                    break;
+                };
+                index = next;
                 complete(project, run, index, provider, engine).await?;
             }
         }
     }
-    finalize(
-        project,
-        run,
-        engine,
-        options.no_auto_render || options.only_shot.is_some(),
-        options.skip_dialogue,
-    )
+    let unresolved = unresolved_video_error(run);
+    if unresolved.is_none()
+        || run
+            .jobs
+            .iter()
+            .any(|job| job.kind == "video" && job.state == "completed")
+    {
+        finalize(
+            project,
+            run,
+            engine,
+            options.no_auto_render || options.only_shot.is_some(),
+            options.skip_dialogue,
+        )?;
+    }
+    unresolved.map_or(Ok(()), Err)
 }
 fn audio_duration(engine: &Ffmpeg, path: &std::path::Path) -> Result<f64> {
     let output = std::process::Command::new(&engine.ffprobe)
@@ -841,6 +1101,9 @@ fn audio_duration(engine: &Ffmpeg, path: &std::path::Path) -> Result<f64> {
         .filter(|n| n.is_finite() && *n > 0.0)
         .ok_or_else(|| Error::new(8, "AUDIO_PROBE_FAILED", "Audio duration unavailable"))
 }
+
+/// Return a pollable job index, or None only after durably recording a missing
+/// acknowledgement with its full reservation. All other failures stop scheduling.
 async fn submit(
     project: &Project,
     run: &mut Run,
@@ -849,7 +1112,7 @@ async fn submit(
     attempt: u32,
     provider: &dyn ModelProvider,
     stager: &dyn AssetStager,
-) -> Result<usize> {
+) -> Result<Option<usize>> {
     check_cancel(project, run)?;
     for reference in &plan.references {
         nimo_assets::verify(project, &reference.entity, &reference.asset)?;
@@ -864,20 +1127,15 @@ async fn submit(
         input_references: vec![],
         generate_audio: plan.native_audio,
     };
-    for reference in &plan.references {
-        if plan.input_mode == "frames"
-            && !["first-frame", "last-frame"].contains(&reference.asset.role.as_str())
-        {
-            continue;
-        }
-        let url = stager
+    for reference in supplied_references(&plan.references, plan.input_mode == "frames") {
+        let input = stager
             .stage(
                 &nimo_assets::asset_path(project, &reference.entity, &reference.asset)?,
                 &reference.asset.sha256,
                 &reference.asset.mime,
             )
             .await?;
-        let mut image = json!({"type":"image_url","image_url":{"url":url}});
+        let mut image = input.image_part();
         if plan.input_mode == "frames" {
             image["frame_type"] = json!(reference.asset.role.replace('-', "_"));
             request.frame_images.push(image);
@@ -908,10 +1166,14 @@ async fn submit(
         remote_id: None,
         generation_id: None,
         operation_id: operation.clone(),
-        output: scene.directory.join(format!("generations/{take_id}.mp4")),
+        output: PathBuf::from(format!(
+            "media/generations/{}/{take_id}.mp4",
+            scene.document.metadata.id
+        )),
         take_id,
         request_hash: hash_bytes(&serde_json::to_vec(plan)?),
         error: None,
+        error_context: Value::Null,
         audio,
     });
     persist(project, run)?;
@@ -919,15 +1181,25 @@ async fn submit(
     let remote = match provider.submit_video(&request).await {
         Ok(remote) => remote,
         Err(e) => {
-            run.jobs[index].state =
-                if e.code == "SUBMISSION_UNCERTAIN" || e.context["submission_uncertain"] == true {
-                    "submission_uncertain"
-                } else {
-                    "failed"
-                }
-                .into();
+            let uncertain =
+                e.code == "SUBMISSION_UNCERTAIN" || e.context["submission_uncertain"] == true;
+            run.jobs[index].state = if uncertain {
+                "submission_uncertain"
+            } else {
+                "failed"
+            }
+            .into();
             run.jobs[index].error = Some(e.code.clone());
+            run.jobs[index].error_context = e.context.clone();
             run.ledger.state(&operation, "unknown")?;
+            if uncertain {
+                run.warnings.push(format!(
+                    "{}: {}. Video submission uncertain, reservation held. No automatic retry.",
+                    plan.shot_id, e.message
+                ));
+                persist(project, run)?;
+                return Ok(None);
+            }
             persist(project, run)?;
             return Err(e);
         }
@@ -937,7 +1209,7 @@ async fn submit(
     run.jobs[index].state = "pending".into();
     run.ledger.state(&operation, "submitted")?;
     persist(project, run)?;
-    Ok(index)
+    Ok(Some(index))
 }
 async fn complete(
     project: &Project,
@@ -993,7 +1265,7 @@ async fn complete(
             "completed" => {
                 run.jobs[index].state = "downloading".into();
                 persist(project, run)?;
-                let path = safe_join(&project.root, &job.output)?;
+                let path = nimo_core::storage::resolve(project, &job.output)?;
                 if !path.exists() {
                     let mut attempts = 0;
                     loop {
@@ -1042,9 +1314,33 @@ async fn complete(
                 });
                 let audio_ok = !plan.native_audio || probe.as_ref().is_ok_and(|p| p.audio);
                 let valid = decodable && duration_ok && dimensions_ok && audio_ok;
-                let qc = json!({"schema":"nimo-qc/0.1","shot_id":job.shot_id,"take_id":job.take_id,"checks":{"decodable":if decodable{"pass"}else{"fail"},"duration":if duration_ok{"pass"}else{"fail"},"dimensions":if dimensions_ok{"pass"}else{"fail"},"native_audio":if audio_ok{"pass"}else{"fail"},"face_consistency":"uncertain","dialogue_wording":"not_tested","lip_sync":"not_verified"},"selection":if valid{"provisional"}else{"rejected"},"fixture":provider.fixture(),"warnings":["Human continuity and performance review required"]});
+                if !plan.native_audio && probe.as_ref().is_ok_and(|p| p.audio) {
+                    run.warnings.push(format!("{} contains an embedded audio stream although native audio was disabled. Its source bytes are retained; review renders exclude embedded provider audio.", job.take_id));
+                }
+                let mut qc = json!({"schema":"nimo-qc/0.1","shot_id":job.shot_id,"take_id":job.take_id,"checks":{"decodable":if decodable{"pass"}else{"fail"},"duration":if duration_ok{"pass"}else{"fail"},"dimensions":if dimensions_ok{"pass"}else{"fail"},"native_audio":if audio_ok{"pass"}else{"fail"},"face_consistency":"uncertain","dialogue_wording":"not_tested","lip_sync":"not_verified"},"selection":if valid{"provisional"}else{"rejected"},"fixture":provider.fixture(),"warnings":["Human continuity and performance review required"]});
+                if let Some(layout) = &plan.spatial {
+                    let evidence = if valid {
+                        spatial::check(
+                            project,
+                            engine,
+                            layout,
+                            &plan.references,
+                            &path,
+                            plan.editorial_duration,
+                        )
+                    } else {
+                        json!({"status":"unmeasured","reason":"structural_qc_failed"})
+                    };
+                    qc["checks"]["spatial"] = evidence["status"].clone();
+                    run.warnings.push(format!(
+                        "{} spatial continuity: {}. Director review required.",
+                        job.shot_id,
+                        evidence["status"].as_str().unwrap_or("unmeasured")
+                    ));
+                    qc["spatial"] = evidence;
+                }
                 let (scene, _) = project.shot(&job.shot_id)?;
-                let take = Take {
+                let mut take = Take {
                     schema: "nimo-take/0.1".into(),
                     id: job.take_id.clone(),
                     shot_id: job.shot_id.clone(),
@@ -1054,9 +1350,12 @@ async fn complete(
                     source: provider.name().into(),
                     created_at: chrono::Utc::now().to_rfc3339(),
                     audio: job.audio,
-                    provenance: json!({"run_id":run.run_id,"job_id":job.id,"remote_id":remote,"request_hash":job.request_hash,"references":plan.references,"model":plan.model.id,"native_audio_experimental":plan.native_audio,"voice_targets":plan.voice_targets}),
+                    provenance: json!({"run_id":run.run_id,"job_id":job.id,"remote_id":remote,"request_hash":job.request_hash,"references":plan.references,"transmitted_references":plan.transmitted_references,"model":plan.model.id,"native_audio_experimental":plan.native_audio,"voice_targets":plan.voice_targets,"performances":plan.audio.iter().filter_map(|a|a.performance.as_ref()).collect::<Vec<_>>(),"editorial_duration":if plan.editorial_duration > 0.0 {plan.editorial_duration} else {f64::from(plan.duration)}}),
                     qc: qc.clone(),
                 };
+                if let Some(layout) = &plan.spatial {
+                    take.provenance["spatial"] = serde_json::to_value(layout)?;
+                }
                 let record = safe_join(
                     &project.root,
                     scene
@@ -1249,18 +1548,25 @@ pub async fn resume(
             && run.jobs[index].state != "qc_failed"
         {
             if run.jobs[index].remote_id.is_none() {
-                run.jobs[index].state = "submission_uncertain".into();
-                persist(project, &run)?;
-                return Err(Error::new(
-                    5,
-                    "SUBMISSION_UNCERTAIN",
-                    "Saved intent has no remote ID; safe lookup is unavailable. Do not retry the purchase blindly",
-                ));
+                if !matches!(
+                    run.jobs[index].state.as_str(),
+                    "submission_uncertain" | "failed" | "expired" | "cancelled"
+                ) {
+                    // A crash between sending and saving the acknowledgement is ambiguous.
+                    run.jobs[index].state = "submission_uncertain".into();
+                    run.ledger.state(&run.jobs[index].operation_id, "unknown")?;
+                    persist(project, &run)?;
+                }
+                // A different shot can have a recoverable ID later in the same run.
+                continue;
             }
             if let Err(e) = complete(project, &mut run, index, provider, engine).await {
                 return Err(failed(project, &mut run, e));
             }
         }
+    }
+    if let Some(error) = unresolved_video_error(&run) {
+        return Err(failed(project, &mut run, error));
     }
     finalize(project, &mut run, engine, false, false)?;
     Ok(serde_json::to_value(run)?)
@@ -1340,6 +1646,26 @@ pub fn costs(project: &Project, scene: Option<&str>) -> Result<Value> {
         }
     }
     let mut agent_sessions = vec![];
+    let reference_runs = if scene.is_none() {
+        references::runs(project)?
+    } else {
+        vec![]
+    };
+    for reference in &reference_runs {
+        let ledger: Ledger = serde_json::from_value(reference["ledger"].clone())?;
+        if reference["fixture"] == true {
+            fixture_usd = fixture_usd.plus(ledger.committed()?)?;
+            continue;
+        }
+        for operation in &ledger.operations {
+            if let Some(actual) = operation.provider_reported_actual {
+                reported = reported.plus(actual)?;
+            } else {
+                reserved = reserved.plus(operation.reserved)?;
+                unknown += 1;
+            }
+        }
+    }
     if scene.is_none() {
         let directory = safe_join(&project.root, "production/agent-sessions")?;
         if directory.is_dir() {
@@ -1352,6 +1678,13 @@ pub fn costs(project: &Project, scene: Option<&str>) -> Result<Value> {
                     let ledger: Ledger = serde_json::from_value(value["ledger"].clone())?;
                     for operation in &ledger.operations {
                         if operation.kind == "production_allocation" {
+                            continue;
+                        }
+                        if operation.kind == "reference_allocation"
+                            && reference_runs
+                                .iter()
+                                .any(|run| run["consent"]["parent_run_id"] == value["session_id"])
+                        {
                             continue;
                         }
                         if value["fixture"] == true {
@@ -1375,7 +1708,7 @@ pub fn costs(project: &Project, scene: Option<&str>) -> Result<Value> {
         }
     }
     Ok(
-        json!({"reported_actual_usd":reported,"fixture_accounting_usd":fixture_usd,"reserved_or_unknown_usd":reserved,"unknown_operations":unknown,"agent_sessions":agent_sessions,"runs":runs.iter().map(|r|json!({"run_id":r.run_id,"scene_id":r.scene_id,"ledger":r.ledger})).collect::<Vec<_>>()}),
+        json!({"reported_actual_usd":reported,"fixture_accounting_usd":fixture_usd,"reserved_or_unknown_usd":reserved,"unknown_operations":unknown,"reference_runs":reference_runs,"agent_sessions":agent_sessions,"runs":runs.iter().map(|r|json!({"run_id":r.run_id,"scene_id":r.scene_id,"ledger":r.ledger})).collect::<Vec<_>>()}),
     )
 }
 
@@ -1413,6 +1746,7 @@ pub async fn planning_envelope(
         characters: scene.document.metadata.characters.clone(),
         vehicles: scene.document.metadata.vehicles.clone(),
         location: scene.document.metadata.location.clone(),
+        spatial_view: None,
         wardrobe: scene.document.metadata.wardrobe.clone(),
         requires_dialogue: scene.document.metadata.requires_dialogue && !options.skip_dialogue,
         dialogue: vec![],
@@ -1548,3 +1882,6 @@ async fn plan_then_produce(
     output["original_envelope_cap_usd"] = json!(cap);
     Ok(output)
 }
+
+#[cfg(test)]
+mod recorded_worker_tests;

@@ -1,4 +1,6 @@
 //! Reference registration, immutable approvals, and shot-specific dependency resolution.
+pub mod performances;
+pub mod voices;
 use nimo_core::{
     Document, Error, Project, ReferenceNeed, Result, Scene, ShotMeta,
     fs::{Lock, atomic_write, hash, hash_bytes, safe_join},
@@ -163,6 +165,19 @@ pub fn import(
     rights: &str,
     fixture: bool,
 ) -> Result<Asset> {
+    import_with_provenance(project, source, kind, entity, role, rights, fixture, None)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn import_with_provenance(
+    project: &Project,
+    source: &Path,
+    kind: &str,
+    entity: &str,
+    role: &str,
+    rights: &str,
+    fixture: bool,
+    generation: Option<Value>,
+) -> Result<Asset> {
     project.ensure_valid()?;
     let e = project.entity(entity)?;
     if e.kind != kind || !valid_role(role) {
@@ -210,6 +225,13 @@ pub fn import(
             "Image dimensions exceed safety limits",
         ));
     }
+    image::load_from_memory_with_format(&bytes, format).map_err(|_| {
+        Error::new(
+            2,
+            "INVALID_IMAGE",
+            "Image header exists but pixel data cannot be decoded",
+        )
+    })?;
     let _lock = Lock::acquire(&safe_join(
         &project.root,
         format!(".nimo/state/refs-{entity}.lock"),
@@ -225,7 +247,7 @@ pub fn import(
         + 1;
     let id = format!("{entity}-{role}-v{version:03}");
     let path = PathBuf::from(format!("candidates/{id}.{extension}"));
-    let asset = Asset {
+    let mut asset = Asset {
         id,
         role: role.into(),
         status: "candidate".into(),
@@ -241,6 +263,11 @@ pub fn import(
         fixture,
         extra: Default::default(),
     };
+    if let Some(generation) = generation {
+        asset.source = "generated".into();
+        asset.extra.insert("generation".into(), generation);
+        asset.extra.insert("ai_generated".into(), json!(true));
+    }
     atomic_write(&asset_path(project, entity, &asset)?, &bytes, false)?;
     m.assets.push(asset.clone());
     atomic_write(
@@ -365,6 +392,19 @@ pub fn list(project: &Project, entity: &str) -> Result<Value> {
     let m = manifest(project, entity)?;
     Ok(json!(m.assets.iter().map(|a|json!({"asset":a,"available":asset_path(project,entity,a).is_ok_and(|p|p.is_file()),"verified":verify(project,entity,a).is_ok()})).collect::<Vec<_>>()))
 }
+pub fn pending(project: &Project) -> Result<Value> {
+    let mut assets = Vec::new();
+    for entity in &project.entities {
+        let id = &entity.document.metadata.id;
+        for asset in manifest(project, id)?.assets {
+            if asset.status == "candidate" {
+                let available = asset_path(project, id, &asset).is_ok_and(|path| path.is_file());
+                assets.push(json!({"entity":id,"verified":verify(project,id,&asset).is_ok(),"available":available,"asset":asset}));
+            }
+        }
+    }
+    Ok(json!(assets))
+}
 pub fn voice(project: &Project, entity: &str) -> Result<Voice> {
     let e = project.entity(entity)?;
     if e.kind != "character" {
@@ -465,6 +505,7 @@ pub fn set_voice(
                 "Expected a WAV or MP3 recording of at most 15 MiB",
             ));
         }
+        nimo_media::Ffmpeg::default().inspect_audio(source)?;
         let hash = hash_bytes(&bytes);
         let extension = if bytes.starts_with(b"RIFF") {
             "wav"
@@ -510,6 +551,8 @@ pub struct Blocker {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShotPreflight {
     pub shot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial: Option<nimo_core::spatial::ShotLayout>,
     pub references: Vec<ResolvedReference>,
     pub voices: Vec<Voice>,
     pub blockers: Vec<Blocker>,
@@ -542,8 +585,45 @@ pub fn resolve_shot(
     scene: &Scene,
     shot: &Document<ShotMeta>,
 ) -> Result<ShotPreflight> {
+    resolve_shot_inner(project, scene, shot, false)
+}
+/// Resolve visual inputs for a new frame candidate without requiring dialogue voices.
+pub fn resolve_frame_inputs(
+    project: &Project,
+    scene: &Scene,
+    shot: &Document<ShotMeta>,
+) -> Result<ShotPreflight> {
+    let mut source = shot.clone();
+    source
+        .metadata
+        .reference_requirements
+        .retain(|need| !["first-frame", "last-frame"].contains(&need.role.as_str()));
+    resolve_shot_inner(project, scene, &source, true)
+}
+fn resolve_shot_inner(
+    project: &Project,
+    scene: &Scene,
+    shot: &Document<ShotMeta>,
+    skip_voices: bool,
+) -> Result<ShotPreflight> {
     let m = &shot.metadata;
     let mut needs = m.reference_requirements.clone();
+    let spatial = nimo_core::spatial::resolve(project, scene, m)?;
+    if let Some(layout) = &spatial {
+        // The view supplies the version for matching unpinned roles. Conflicting
+        // explicit versions are rejected by resolve. Keep every unrelated need.
+        for pin in layout.view.references.iter().rev() {
+            needs.retain(|n| !(n.entity == pin.entity && n.role == pin.role));
+            needs.insert(
+                0,
+                ReferenceNeed {
+                    entity: pin.entity.clone(),
+                    role: pin.role.clone(),
+                    asset_id: Some(pin.asset_id.clone()),
+                },
+            );
+        }
+    }
     for character in &m.characters {
         if !needs
             .iter()
@@ -633,6 +713,7 @@ pub fn resolve_shot(
         }
     }
     let mut result = ShotPreflight {
+        spatial,
         shot_id: m.id.clone(),
         references: vec![],
         voices: vec![],
@@ -704,7 +785,7 @@ pub fn resolve_shot(
             "Declare exact dialogue turns and canonical speaker IDs before generation",
         ));
     }
-    if m.has_dialogue() {
+    if !skip_voices && m.has_dialogue() {
         let speakers = if m.dialogue.is_empty() {
             m.characters.clone()
         } else {
@@ -732,6 +813,58 @@ pub fn resolve_shot(
                             "A real approved, rights-cleared voice is required",
                         ));
                     }
+                    let mut recorded = true;
+                    for (index, turn) in m
+                        .dialogue
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.speaker == speaker)
+                    {
+                        match performances::approved_for_turn(project, &m.id, index + 1) {
+                            Ok(Some(performance)) => {
+                                if performance.fixture {
+                                    result.blockers.push(block(
+                                        &m.id,
+                                        Some(&speaker),
+                                        None,
+                                        "FIXTURE_PERFORMANCE",
+                                        "Fixture performances cannot establish production dialogue",
+                                    ));
+                                }
+                            }
+                            Ok(None) => recorded = false,
+                            Err(error) => {
+                                recorded = false;
+                                result.blockers.push(block(
+                                    &m.id,
+                                    Some(&turn.speaker),
+                                    None,
+                                    &error.code,
+                                    error.message,
+                                ));
+                            }
+                        }
+                    }
+                    if (!recorded || m.dialogue.is_empty())
+                        && (v.model == "not-configured" || v.model.trim().is_empty())
+                    {
+                        result.blockers.push(block(
+                            &m.id,
+                            Some(&speaker),
+                            None,
+                            "VOICE_BACKEND_UNCONFIGURED",
+                            "Select and verify a compatible speech backend for this approved voice",
+                        ));
+                    }
+                    if let Err(error) = voices::verify(project, &v) {
+                        result.blockers.push(block(
+                            &m.id,
+                            Some(&speaker),
+                            None,
+                            &error.code,
+                            error.message,
+                        ));
+                    }
                     if let Some(reference) = &v.reference {
                         let path = safe_join(&project.root, reference)?;
                         if !path.is_file()
@@ -756,6 +889,18 @@ pub fn resolve_shot(
     Ok(result)
 }
 pub fn preflight(project: &Project, id: &str) -> Result<Preflight> {
+    preflight_with_skipped_dialogue(project, id, false)
+}
+/// Explicit provider-native voice review. This does not approve or configure custom
+/// voices; visual approvals and exact canonical dialogue assignment remain mandatory.
+pub fn preflight_native_audio_review(project: &Project, id: &str) -> Result<Preflight> {
+    preflight_with_skipped_dialogue(project, id, true)
+}
+pub fn preflight_with_skipped_dialogue(
+    project: &Project,
+    id: &str,
+    skip_voices: bool,
+) -> Result<Preflight> {
     project.ensure_valid()?;
     let scene = project.scene(id)?;
     let mut shots = vec![];
@@ -770,7 +915,7 @@ pub fn preflight(project: &Project, id: &str) -> Result<Preflight> {
         ));
     }
     for shot in &scene.shots {
-        let mut resolved = resolve_shot(project, scene, shot)?;
+        let mut resolved = resolve_shot_inner(project, scene, shot, skip_voices)?;
         if let Err(error) = nimo_core::script::validate_assignment(
             &scene.document.metadata,
             &scene.document.body,
@@ -814,6 +959,28 @@ pub fn validate_library(project: &Project) -> Vec<nimo_core::Diagnostic> {
     let mut diagnostics = vec![];
     for entity in &project.entities {
         let id = &entity.document.metadata.id;
+        if let Some(layout) = &entity.spatial {
+            for (view, camera) in &layout.views {
+                for pin in &camera.references {
+                    if !manifest(project, &pin.entity).is_ok_and(|lib| {
+                        lib.assets
+                            .iter()
+                            .any(|a| a.id == pin.asset_id && a.role == pin.role)
+                    }) {
+                        diagnostics.push(nimo_core::Diagnostic {
+                            severity: "ERROR".into(),
+                            code: "SPATIAL_REFERENCE_MISSING".into(),
+                            message: format!(
+                                "View {view} needs registered {} {} on {}",
+                                pin.role, pin.asset_id, pin.entity
+                            ),
+                            path: entity.directory.join("spatial.yaml"),
+                            hint: None,
+                        });
+                    }
+                }
+            }
+        }
         match manifest(project, id) {
             Err(error) => diagnostics.push(nimo_core::Diagnostic {
                 severity: "ERROR".into(),
@@ -843,18 +1010,68 @@ pub fn validate_library(project: &Project) -> Vec<nimo_core::Diagnostic> {
                 }
             }
         }
-        if entity.kind == "character"
-            && safe_join(&project.root, entity.directory.join("voice.yaml"))
-                .is_ok_and(|p| p.exists())
-            && let Err(error) = voice(project, id)
-        {
-            diagnostics.push(nimo_core::Diagnostic {
-                severity: "ERROR".into(),
-                code: error.code,
-                message: error.message,
-                path: entity.directory.join("voice.yaml"),
-                hint: None,
-            });
+        if entity.kind == "character" {
+            let voice_path = entity.directory.join("voice.yaml");
+            if safe_join(&project.root, &voice_path).is_ok_and(|p| p.exists()) {
+                match voice(project, id) {
+                    Err(error) => diagnostics.push(nimo_core::Diagnostic {
+                        severity: "ERROR".into(),
+                        code: error.code,
+                        message: error.message,
+                        path: voice_path.clone(),
+                        hint: None,
+                    }),
+                    Ok(record) => {
+                        if let Err(error) = voices::verify(project, &record) {
+                            diagnostics.push(nimo_core::Diagnostic {
+                                severity: if record.status == "approved" {
+                                    "ERROR"
+                                } else {
+                                    "WARNING"
+                                }
+                                .into(),
+                                code: error.code,
+                                message: error.message,
+                                path: voice_path.clone(),
+                                hint: Some(
+                                    "Restore the original recording or import a new voice version"
+                                        .into(),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            match voices::list(project, Some(id), false) {
+                Err(error) => diagnostics.push(nimo_core::Diagnostic {
+                    severity: "ERROR".into(),
+                    code: error.code,
+                    message: error.message,
+                    path: entity.directory.join("voices"),
+                    hint: None,
+                }),
+                Ok(records) => {
+                    for record in records {
+                        if let Err(error) = voices::verify(project, &record) {
+                            diagnostics.push(nimo_core::Diagnostic {
+                                severity: if record.status == "approved" {
+                                    "ERROR"
+                                } else {
+                                    "WARNING"
+                                }
+                                .into(),
+                                code: error.code,
+                                message: error.message,
+                                path: entity.directory.join("voices"),
+                                hint: Some(
+                                    "Restore the original recording or import a new voice version"
+                                        .into(),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
     diagnostics

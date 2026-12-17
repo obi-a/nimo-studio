@@ -1,5 +1,6 @@
 /target/
 /.local-tools/
+/the-hidden-city/
 .env
 .env.*
 *.tmp

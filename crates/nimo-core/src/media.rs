@@ -36,6 +36,165 @@ pub struct Take {
     pub qc: Value,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TakeReview {
+    pub schema: String,
+    pub id: String,
+    pub shot_id: String,
+    pub take_id: String,
+    pub snapshot_sha256: String,
+    pub findings: BTreeMap<String, String>,
+    pub notes: String,
+    pub created_at: String,
+    pub fixture: bool,
+}
+fn valid_findings(findings: &BTreeMap<String, String>) -> bool {
+    let criteria = [
+        "words",
+        "speaker",
+        "voice",
+        "appearance",
+        "geography",
+        "mouth_movement",
+    ];
+    findings.len() == criteria.len()
+        && criteria.iter().all(|key| {
+            findings.get(*key).is_some_and(|value| {
+                ["pass", "fail", "uncertain", "not_applicable"].contains(&value.as_str())
+            })
+        })
+}
+fn review_snapshot(project: &Project, shot_id: &str, take_id: &str) -> Result<String> {
+    let (scene, shot) = project.shot(shot_id)?;
+    let take = take(project, scene, take_id)?;
+    if take.shot_id != shot_id {
+        return Err(Error::new(
+            2,
+            "TAKE_SHOT_MISMATCH",
+            "Take belongs to another shot",
+        ));
+    }
+    let mut voices = BTreeMap::new();
+    for turn in &shot.metadata.dialogue {
+        let relative = project.entity(&turn.speaker)?.directory.join("voice.yaml");
+        let path = safe_join(&project.root, relative)?;
+        voices.insert(
+            turn.speaker.clone(),
+            if path.is_file() {
+                Some(crate::fs::hash(&path)?)
+            } else {
+                None
+            },
+        );
+    }
+    let mut snapshot =
+        serde_json::json!({"take":take,"shot":shot,"scene":scene.document,"voices":voices});
+    if let Some(layout) = crate::spatial::resolve(project, scene, &shot.metadata)? {
+        snapshot["spatial"] = serde_json::to_value(layout)?;
+    }
+    Ok(crate::fs::hash_bytes(&serde_json::to_vec(&snapshot)?))
+}
+pub fn record_review(
+    project: &Project,
+    shot_id: &str,
+    take_id: &str,
+    findings: BTreeMap<String, String>,
+    notes: &str,
+    confirmed: bool,
+) -> Result<TakeReview> {
+    if !confirmed {
+        return Err(Error::new(
+            7,
+            "DIRECTOR_APPROVAL_REQUIRED",
+            "Human take review requires explicit director confirmation",
+        ));
+    }
+    if notes.len() > 16384 || !valid_findings(&findings) {
+        return Err(Error::new(
+            2,
+            "INVALID_TAKE_REVIEW",
+            "Supply all six review criteria and valid findings; notes may be at most 16 KiB",
+        ));
+    }
+    let (scene, _) = project.shot(shot_id)?;
+    let take = take(project, scene, take_id)?;
+    for (relative, expected) in std::iter::once((&take.path, &take.sha256))
+        .chain(take.audio.iter().map(|a| (&a.path, &a.sha256)))
+    {
+        if crate::fs::hash(&crate::storage::resolve(project, relative)?)? != *expected {
+            return Err(Error::new(
+                8,
+                "TAKE_MEDIA_CHANGED",
+                "Restore registered media bytes before reviewing",
+            ));
+        }
+    }
+    let review = TakeReview {
+        schema: "nimo-take-review/0.1".into(),
+        id: format!("review-{}", uuid::Uuid::new_v4()),
+        shot_id: shot_id.into(),
+        take_id: take_id.into(),
+        snapshot_sha256: review_snapshot(project, shot_id, take_id)?,
+        findings,
+        notes: notes.into(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        fixture: take.fixture || take.audio.iter().any(|a| a.fixture),
+    };
+    write_json(
+        &safe_join(
+            &project.root,
+            scene
+                .directory
+                .join(format!("production/take-reviews/{}.json", review.id)),
+        )?,
+        &review,
+        false,
+    )?;
+    Ok(review)
+}
+pub fn reviews(project: &Project, shot_id: &str, take_id: &str) -> Result<Vec<Value>> {
+    let (scene, _) = project.shot(shot_id)?;
+    let snapshot = review_snapshot(project, shot_id, take_id)?;
+    let relative = scene.directory.join("production/take-reviews");
+    let directory = safe_join(&project.root, &relative)?;
+    let mut records = vec![];
+    if directory.is_dir() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if !entry.path().extension().is_some_and(|e| e == "json") {
+                continue;
+            }
+            let record: TakeReview = serde_json::from_slice(&fs::read(safe_join(
+                &project.root,
+                relative.join(entry.file_name()),
+            )?)?)?;
+            if record.schema != "nimo-take-review/0.1"
+                || entry.file_name().to_string_lossy() != format!("{}.json", record.id)
+                || !valid_findings(&record.findings)
+                || record.notes.len() > 16384
+            {
+                return Err(Error::new(
+                    2,
+                    "INVALID_TAKE_REVIEW",
+                    "Review schema or filename mismatch",
+                ));
+            }
+            if record.shot_id != shot_id || record.take_id != take_id {
+                continue;
+            }
+            records.push(
+                serde_json::json!({"current":record.snapshot_sha256==snapshot,"review":record}),
+            );
+        }
+    }
+    records.sort_by_key(|value| {
+        value["review"]["created_at"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned()
+    });
+    Ok(records)
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Selection {
     pub take_id: String,
     pub status: String,
@@ -99,9 +258,9 @@ fn read_take(project: &Project, scene: &Scene, relative: &std::path::Path) -> Re
             "Take schema, ID, or shot association is invalid",
         ));
     }
-    safe_join(&project.root, &take.path)?;
+    crate::storage::resolve(project, &take.path)?;
     for audio in &take.audio {
-        safe_join(&project.root, &audio.path)?;
+        crate::storage::resolve(project, &audio.path)?;
     }
     Ok(take)
 }
@@ -155,7 +314,7 @@ pub fn select(project: &Project, shot_id: &str, take_id: &str, status: &str) -> 
             "Take belongs to a different shot",
         ));
     }
-    let path = safe_join(&project.root, &selected.path)?;
+    let path = crate::storage::resolve(project, &selected.path)?;
     if !path.is_file() || crate::fs::hash(&path)? != selected.sha256 {
         return Err(Error::new(
             8,
@@ -164,7 +323,7 @@ pub fn select(project: &Project, shot_id: &str, take_id: &str, status: &str) -> 
         ));
     }
     for audio in &selected.audio {
-        let path = safe_join(&project.root, &audio.path)?;
+        let path = crate::storage::resolve(project, &audio.path)?;
         if !path.is_file() || crate::fs::hash(&path)? != audio.sha256 {
             return Err(Error::new(
                 8,

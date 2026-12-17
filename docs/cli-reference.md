@@ -7,12 +7,14 @@ Run `nimo --help` and `nimo <command> --help` for complete argument lists. Globa
 | `new` | Embedded `empty` or `demo` scaffold, optional Git initialization, read-only dry-run |
 | `project` | `validate [--strict]`, `info`, `migrate [--from studio-0.1] [--apply]` |
 | `config` | `show --effective`, `set KEY VALUE --scope user|project` |
-| `scene` | `list`, `show`, `new`, `plan`, `preflight`, `produce`, `render` |
+| `scene` | `list`, `show`, `new`, `plan`, `preflight`, `produce`, `render`, [`spatial SCENE_ID [--shot SHOT_ID] [--check]`](project-format-v0.1.md#spatial-continuity) |
 | `shot` | `list SCENE_ID`, `show SHOT_ID`, `generate SHOT_ID` |
 | `character`, `vehicle`, `location` | `list`, `show ID` |
-| `refs` | `import`, `list`, `show SCENE_ID`, `validate SCENE_ID`, `approve ASSET_ID --confirm` |
-| `voice` | `show`, `set --model ID --voice ID|--reference FILE [--approve] --rights …` |
-| `take` | `list SHOT_ID`, `select SHOT_ID TAKE_ID --confirm` |
+| `refs` | `import`, `generate`, `pending`, `inspect ASSET_ID`, `runs`, `recover RUN_ID`, `list`, `show SCENE_ID`, `validate SCENE_ID`, `approve ASSET_ID --confirm` |
+| `voice` | `import CHARACTER_ID [FILE]`, `list [CHARACTER_ID]`, `pending`, `inspect ASSET_ID`, `approve ASSET_ID --confirm`, `show`, legacy `set` |
+| `performance` | `import SHOT_ID FILE --turn N`, `list [SHOT_ID] [--pending]`, `inspect ASSET_ID`, `approve ASSET_ID --confirm` |
+| `models` | `list --kind MODALITY [--refresh]`, cached `show MODEL_ID`, endpoint-bound `show MODEL_ID --kind MODALITY --refresh` |
+| `take` | `list SHOT_ID`, `review SHOT_ID TAKE_ID [findings] --confirm`, `reviews SHOT_ID TAKE_ID`, `select SHOT_ID TAKE_ID --confirm` |
 | `job` | `list`, `show`, `resume`, `cancel --confirm` |
 | `costs` | `show [--scene ID]` |
 | `agent` | Interactive director or a bounded one-shot instruction; proposal inspection/application |
@@ -21,13 +23,21 @@ Run `nimo --help` and `nimo <command> --help` for complete argument lists. Globa
 
 `--dry-run` performs no writes or paid calls. It uses local catalog caches, reports unknown estimates, and never refreshes models implicitly. Standalone `scene plan` takes `--budget-usd` and `--approve-spend` because planning inference may cost money.
 
+`scene produce --experimental-native-audio` explicitly selects provider-generated voices and ambience for an exploratory review. It defers custom voice setup while preserving approved visuals, canonical dialogue, privacy and spending gates. It does not approve custom voice assets. Native wording and identity require listening review; audio is retained on all shots, with no dialogue requested on silent-dialogue shots. This option conflicts with `--skip-dialogue`. Default production continues to require approved custom voices or recorded performances.
+
 `--dry-run` and `--resume` cannot be combined: the CLI and production service reject the combination with exit 2 before recovery, provider polling, or filesystem writes.
+
+If the provider may have accepted a video but returned no usable job ID, production holds the full reservation, skips further attempts at that shot and continues independent shots within the approved quote. It processes acknowledged jobs in the batch and can render a partial review when usable takes are available. The run reports `SUBMISSION_UNCERTAIN` with exit 5 and JSON fields `uncertain_shots`, `completed_shots` and `review_path` in the error context. A definite rejection, cancellation, spending violation or other blocking error still stops scheduling.
+
+Resume checks all acknowledged video jobs, even those listed after an unresolved submission. It never purchases unsent shots or repeats an uncertain request. A provider may still be processing an unacknowledged request. Check provider activity and review the remaining cap before explicitly authorizing a replacement. Starting a new scene run can purchase provisional shots again.
 
 `scene plan --replace-draft` preserves shots with director-approved selections in `production/selected-takes.yaml`, as well as shots already marked approved in frontmatter. New suggestions remain available in the proposed plan files. The result lists `updated_files` and `preserved_shots`; `active_shots_updated` reflects whether an active shot file actually changed.
 
 For noninteractive spending, both a positive explicit `--budget-usd` and `--approve-spend` are required. Interactive runs show a quote and ask for specific capped approval. `--yes` cannot approve money, references, voices, or takes.
 
 Production supports model preferences, attempts, bounded parallelism, optional dialogue skipping, resume, and optional rendering. `--experimental-native-audio` explicitly opts into provider audio; approved actor voice identity and wording are not guaranteed. Controlled TTS is the default. Unsupported model controls or unverifiable pricing stop before submission.
+
+`--generation-duration SECONDS` explicitly purchases a supported duration at least as long as the source shot. Controlled/silent footage is trimmed from its tail to the source duration. Native dialogue trimming remains blocked. Approved exact recorded performances replace synthesis for their canonical turns; no default or prompted voice is substituted. See the [local workflow](local-production.md) for import, storage and candidate generation examples.
 
 `scene render --output PATH` uses a path relative to the project root and refuses overwrites. `--allow-partial` inserts marked slates and returns 9. `--open` requests the operating system's viewer. Normal CLI commands never open a GUI implicitly.
 

@@ -15,6 +15,7 @@ use std::{
 
 #[derive(Debug, Clone, Default)]
 pub struct AgentOptions {
+    pub reference_entity_grant: Option<String>,
     pub instruction: String,
     pub model: Option<String>,
     pub budget: Option<Usd>,
@@ -24,6 +25,8 @@ pub struct AgentOptions {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(default)]
+    pub reference_started: bool,
     #[serde(default)]
     pub consent: Value,
     pub schema: String,
@@ -145,6 +148,7 @@ fn tools() -> Vec<Value> {
         object(json!({"scene_id":{"type":"string"}}), vec!["scene_id"]),
     ));
     tools.push(tool("start_paid_production","Produce one explicitly host-authorized scene under the remaining session cap. The model cannot grant permission.",object(json!({"scene_id":{"type":"string"}}),vec!["scene_id"])));
+    tools.push(tool("generate_reference_candidate","Generate one candidate for a host-authorized entity within the remaining shared cap. Never approves canon.",object(json!({"entity":{"type":"string"},"role":{"type":"string"},"prompt":{"type":"string"},"sources":{"type":"array","items":{"type":"string"}},"model":{"type":"string"},"shot":{"type":"string"}}),vec!["entity","role","prompt"])));
     tools
 }
 fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -206,6 +210,98 @@ async fn execute_tool(
     args: &Value,
 ) -> Result<Value> {
     match name {
+        "generate_reference_candidate" => {
+            check_fields(
+                args,
+                &["entity", "role", "prompt", "sources", "model", "shot"],
+            )?;
+            let entity = string(args, "entity")?;
+            if options.reference_entity_grant.as_deref() != Some(entity) {
+                return Err(Error::new(
+                    7,
+                    "DIRECTOR_APPROVAL_REQUIRED",
+                    "The host must grant this entity with --allow-reference; a model tool call is not consent",
+                ));
+            }
+            if session.reference_started {
+                return Err(Error::new(
+                    7,
+                    "REFERENCE_ALREADY_STARTED",
+                    "Only one reference generation is allowed per director turn",
+                ));
+            }
+            let remaining = Usd(session
+                .ledger
+                .budget_usd
+                .0
+                .saturating_sub(session.ledger.committed()?.0));
+            let mut reference = nimo_production::references::Options {
+                entity: entity.into(),
+                role: string(args, "role")?.into(),
+                prompt: string(args, "prompt")?.into(),
+                sources: args
+                    .get("sources")
+                    .map(|value| serde_json::from_value(value.clone()))
+                    .transpose()
+                    .map_err(|_| {
+                        Error::new(
+                            2,
+                            "INVALID_TOOL_ARGUMENTS",
+                            "sources must be an array of asset IDs",
+                        )
+                    })?
+                    .unwrap_or_default(),
+                model: args
+                    .get("model")
+                    .map(|_| string(args, "model").map(str::to_owned))
+                    .transpose()?,
+                shot: args
+                    .get("shot")
+                    .map(|_| string(args, "shot").map(str::to_owned))
+                    .transpose()?,
+                budget: Some(remaining),
+                approved: true,
+                parent_run_id: Some(session.session_id.clone()),
+                ..Default::default()
+            };
+            let quote =
+                nimo_production::references::quote(project, &reference, provider, stager).await?;
+            reference.budget = Some(Usd(quote.maximum_usd.0.max(1)));
+            let allocated =
+                nimo_production::references::quote(project, &reference, provider, stager).await?;
+            reference.authorized_plan_hash = Some(allocated.plan_hash);
+            let operation = session
+                .ledger
+                .reserve("reference_allocation", quote.maximum_usd)?;
+            session.reference_started = true;
+            persist(project, session)?;
+            let result =
+                nimo_production::references::generate(project, &reference, provider, stager).await;
+            let children = nimo_production::references::runs(project)?
+                .into_iter()
+                .filter(|record| record["consent"]["parent_run_id"] == session.session_id)
+                .collect::<Vec<_>>();
+            let mut actual = Some(Usd(0));
+            if children.is_empty() {
+                actual = None;
+            }
+            for child in children {
+                let ledger: Ledger = serde_json::from_value(child["ledger"].clone())?;
+                if ledger
+                    .operations
+                    .iter()
+                    .any(|op| op.provider_reported_actual.is_none())
+                {
+                    actual = None;
+                }
+                if let Some(sum) = actual {
+                    actual = Some(sum.plus(ledger.committed()?)?);
+                }
+            }
+            session.ledger.reconcile(&operation, actual)?;
+            persist(project, session)?;
+            result
+        }
         "project_info" => {
             check_fields(args, &[])?;
             Ok(
@@ -557,7 +653,7 @@ pub async fn run(
         format!(".nimo/state/agent-sessions/{id}.lock"),
     )?)?;
     let mut session = Session {
-        consent: json!({"method":"explicit-director-session-cap","at":chrono::Utc::now().to_rfc3339(),"cap_usd":budget,"production_scene_grant":options.production_scene_grant,"context_hash":hash_bytes(&serde_json::to_vec(&messages)?)}),
+        consent: json!({"method":"explicit-director-session-cap","at":chrono::Utc::now().to_rfc3339(),"cap_usd":budget,"production_scene_grant":options.production_scene_grant,"reference_entity_grant":options.reference_entity_grant,"context_hash":hash_bytes(&serde_json::to_vec(&messages)?)}),
         schema: "nimo-agent-session/0.1".into(),
         session_id: id,
         project_id: project.config.id.clone(),
@@ -568,6 +664,7 @@ pub async fn run(
         tool_events: vec![],
         model_jobs: vec![],
         production_started: false,
+        reference_started: false,
         fixture: provider.fixture(),
         response: None,
     };
@@ -869,6 +966,7 @@ pub fn apply_proposal(
                     characters: draft.characters,
                     vehicles: draft.vehicles,
                     location: draft.location,
+                    spatial_view: draft.spatial_view,
                     wardrobe: draft.wardrobe,
                     requires_dialogue: draft.requires_dialogue,
                     dialogue: draft.dialogue,

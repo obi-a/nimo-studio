@@ -5,6 +5,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 pub struct MockProvider {
+    pub image_bytes: Option<Vec<u8>>,
+    pub image_submissions: Mutex<Vec<ImageRequest>>,
     pub chat_responses: Mutex<std::collections::VecDeque<ChatResponse>>,
     pub video_responses: Mutex<std::collections::VecDeque<Vec<u8>>>,
     pub video_polls: AtomicUsize,
@@ -12,11 +14,14 @@ pub struct MockProvider {
     pub models: Vec<ModelCaps>,
     pub video: Vec<u8>,
     pub submissions: Mutex<Vec<VideoRequest>>,
+    pub video_submission_error: Option<Error>,
+    /// Per-call faults indexed by the one-based submission number.
+    pub video_submission_errors: std::collections::BTreeMap<usize, Error>,
     pub poll_status: String,
 }
 impl MockProvider {
     pub fn new(video: Vec<u8>) -> Self {
-        Self {chat_responses:Mutex::new(Default::default()),video_responses:Mutex::new(Default::default()),video_polls:AtomicUsize::new(0),audio_bytes:None,models:vec![ModelCaps::from_raw(json!({"id":"fixture/video","supported_durations":[2,4,8],"supported_resolutions":["1080p","720p"],"supported_aspect_ratios":["16:9"],"max_input_references":16,"pricing_skus":{"per-video-second":"0.01"}}),ModelKind::Video).expect("static fixture")],video,submissions:Mutex::new(vec![]),poll_status:"completed".into()}
+        Self {image_bytes:None,image_submissions:Mutex::new(vec![]),chat_responses:Mutex::new(Default::default()),video_responses:Mutex::new(Default::default()),video_polls:AtomicUsize::new(0),audio_bytes:None,models:vec![ModelCaps::from_raw(json!({"id":"fixture/video","supported_durations":[2,4,8],"supported_resolutions":["1080p","720p"],"supported_aspect_ratios":["16:9"],"max_input_references":16,"pricing_skus":{"per-video-second":"0.01"}}),ModelKind::Video).expect("static fixture")],video,submissions:Mutex::new(vec![]),video_submission_error:None,video_submission_errors:Default::default(),poll_status:"completed".into()}
     }
 }
 #[async_trait]
@@ -50,12 +55,19 @@ impl ModelProvider for MockProvider {
             usage: json!({"cost":"0.00"}),
         })
     }
-    async fn generate_image(&self, _: &Value) -> Result<ImageResult> {
-        Err(Error::new(
-            5,
-            "MOCK_UNCONFIGURED",
-            "No image bytes configured",
-        ))
+    async fn generate_image(&self, request: &ImageRequest) -> Result<ImageResult> {
+        self.image_submissions
+            .lock()
+            .map_err(|_| Error::new(10, "MOCK_LOCK", "Mock image lock poisoned"))?
+            .push(request.clone());
+        self.image_bytes
+            .as_ref()
+            .map(|bytes| ImageResult {
+                bytes: bytes.clone(),
+                media_type: "image/png".into(),
+                usage: json!({"cost":"0.001"}),
+            })
+            .ok_or_else(|| Error::new(5, "MOCK_UNCONFIGURED", "No image bytes configured"))
     }
     async fn synthesize_speech(&self, _: &SpeechRequest) -> Result<AudioResult> {
         if let Some(bytes) = &self.audio_bytes {
@@ -77,6 +89,13 @@ impl ModelProvider for MockProvider {
             .lock()
             .map_err(|_| Error::new(10, "MOCK_LOCK", "Mock lock poisoned"))?;
         jobs.push(request.clone());
+        if let Some(error) = self
+            .video_submission_errors
+            .get(&jobs.len())
+            .or(self.video_submission_error.as_ref())
+        {
+            return Err(error.clone());
+        }
         Ok(RemoteJob {
             id: format!("mock-video-{}", jobs.len()),
             generation_id: None,

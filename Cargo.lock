@@ -1115,11 +1115,13 @@ dependencies = [
  "hex",
  "image",
  "nimo-core",
+ "nimo-media",
  "serde",
  "serde-saphyr",
  "serde_json",
  "sha2",
  "tempfile",
+ "uuid",
  "zip",
 ]
 
