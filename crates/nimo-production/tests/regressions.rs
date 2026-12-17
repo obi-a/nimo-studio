@@ -74,6 +74,7 @@ async fn mounted_local_media_is_used_for_generation_and_rendering_without_s3() {
         return;
     };
     let mounted = tempfile::tempdir().unwrap();
+    let mounted_root = mounted.path().canonicalize().unwrap();
     nimo_core::config::set(
         Some(&p),
         "project",
@@ -98,7 +99,7 @@ async fn mounted_local_media_is_used_for_generation_and_rendering_without_s3() {
         assert!(take.fixture);
         assert!(take.path.starts_with("media"));
         let actual = nimo_core::storage::resolve(&p, &take.path).unwrap();
-        assert!(actual.starts_with(mounted.path()));
+        assert!(actual.starts_with(&mounted_root));
         assert!(actual.is_file());
         assert!(!p.root.join(&take.path).exists());
     }

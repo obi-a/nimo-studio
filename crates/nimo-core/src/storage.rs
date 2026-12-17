@@ -161,9 +161,10 @@ mod tests {
             media_dir.path().to_str().unwrap(),
         )
         .unwrap();
+        let mounted_root = media_dir.path().canonicalize().unwrap();
         assert_eq!(
             resolve(&project, "media/takes/one.mp4").unwrap(),
-            media_dir.path().join("takes/one.mp4")
+            mounted_root.join("takes").join("one.mp4")
         );
         assert_eq!(
             resolve(&project, "scenes/legacy.mp4").unwrap(),
