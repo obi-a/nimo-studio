@@ -31,13 +31,19 @@ nimo status
 
 The original demo produces visibly synthetic fixture clips and versioned, probeable `scenes/SC001-a-light-across-the-harbor/compiled/review-vNNN.mp4` files. Its candidate references intentionally block live canon production. A dry-run performs no writes, refreshes, or paid requests.
 
+## Spatial continuity
+
+Define a reusable set layout in `spatial.yaml` next to a project's `location.md`. Each camera view can pin approved references and describe where characters and landmarks belong. With a layout in place, `nimo scene spatial SCENE_ID` shows the resolved views. Add `--check` to compare visible landmarks in selected takes against a pinned reference using local FFmpeg. The check helps flag drift for director review. [Set layout format and examples](docs/project-format-v0.1.md#spatial-continuity)
+
 ## Paid production
 
-Configure `OPENROUTER_API_KEY` in the environment, discover current models, and approve real, rights-cleared references and voices. Media storage defaults to the local filesystem, with configurable mounted-drive storage. Approved local images can be sent inline for image and compatible video generation; S3 delivery is optional. Refresh the chosen video's endpoint bounds before an offline quote. Follow [provider setup and compatibility limits](docs/providers.md), the [local production workflow](docs/local-production.md), and the [manual canary procedure](docs/live-canary.md).
+Set `OPENROUTER_API_KEY` in the environment. With direnv configured for your shell, put the key in the ignored `.env` file at the root of this checkout and run `direnv allow` there to load it into your shell.
+
+Discover current models and approve rights-cleared references and any voices required for controlled dialogue. Nimo stores media locally by default and supports a configured mounted drive. Approved images can be sent inline to compatible image and video endpoints, with S3 available as an optional delivery route. Refresh the chosen video model's endpoint bounds before an offline quote. [Provider setup](docs/providers.md) · [Local production workflow](docs/local-production.md)
 
 Interactive `nimo scene produce SCENE_ID --budget-usd CAP` shows its quote and requests explicit capped consent. Scripts also require `--approve-spend`. Planning and director inference count toward their explicit budgets; `--yes` never approves spending or canon. Unknown pricing/capabilities block requests. Interrupted acknowledged jobs resume using saved IDs without another purchase.
 
-Live OpenRouter generation, S3 staging, model billing, and voice fidelity have **not** been verified with paid requests. Import and approve externally prepared voice IDs, samples, and exact recorded performances. Approved performances can be assembled locally without synthesis; live speech synthesis remains blocked until its endpoint pricing/voice bounds are verified. Lip sync is always `not_verified`. A submitted request is not a completed scene. See [release notes](docs/release-notes.md) for the current limits.
+Manual OpenRouter runs verified inline image delivery, video download and decode, and reconciliation of provider-reported costs for the tested video model. Live S3 staging and controlled speech synthesis remain unverified. You can assemble approved recorded performances locally or use `--experimental-native-audio` for a review with provider-generated voices. Native voice fidelity, lip sync, and the effect of spatial constraints on live generation still require verification. [Manual canary findings](docs/live-canary.md#first-manual-run--2026-11-24) · [Implementation status](docs/IMPLEMENTATION_STATUS.md)
 
 ## Documentation and verification
 
