@@ -22,6 +22,65 @@ fn response(id: &str, tool: Option<(&str, Value)>) -> ChatResponse {
         usage: json!({"cost":"0.001"}),
     }
 }
+
+#[tokio::test]
+async fn reference_candidates_need_host_grants_and_share_the_session_cap() {
+    for granted in [false, true] {
+        let (_dir, p, mut provider) = setup();
+        provider.models.push(
+            ModelCaps::from_raw(
+                json!({"id":"fixture/image","pricing":{"per_image":"0.005"}}),
+                ModelKind::Image,
+            )
+            .unwrap(),
+        );
+        provider.image_bytes =
+            Some(include_bytes!("../../../templates/demo/reference.png").to_vec());
+        let args = json!({"entity":"ada","role":"wardrobe-flight","prompt":"Original TEST FIXTURE wardrobe"});
+        provider.chat_responses.lock().unwrap().extend([
+            response(
+                "first",
+                Some(("generate_reference_candidate", args.clone())),
+            ),
+            response("second", Some(("generate_reference_candidate", args))),
+            response("final", None),
+        ]);
+        let result = run(
+            &p,
+            &AgentOptions {
+                instruction: "Propose fixture wardrobe candidates".into(),
+                budget: Some(Usd(1_000_000)),
+                approved: true,
+                reference_entity_grant: granted.then(|| "ada".into()),
+                ..Default::default()
+            },
+            &provider,
+            &MockStager,
+        )
+        .await
+        .unwrap();
+        if granted {
+            assert_eq!(provider.image_submissions.lock().unwrap().len(), 1);
+            assert_eq!(
+                result["tool_events"][0]["result"]["data"]["asset"]["status"],
+                "candidate"
+            );
+            assert_eq!(
+                result["tool_events"][1]["result"]["error"]["code"],
+                "REFERENCE_ALREADY_STARTED"
+            );
+            let costs = nimo_production::costs(&p, None).unwrap();
+            assert_eq!(costs["fixture_accounting_usd"], "0.004000");
+            assert_eq!(costs["reported_actual_usd"], "0.000000");
+        } else {
+            assert!(provider.image_submissions.lock().unwrap().is_empty());
+            assert_eq!(
+                result["tool_events"][0]["result"]["error"]["code"],
+                "DIRECTOR_APPROVAL_REQUIRED"
+            );
+        }
+    }
+}
 #[tokio::test]
 async fn proposals_need_host_approval_and_preserve_stale_source() {
     let (_dir, p, provider) = setup();

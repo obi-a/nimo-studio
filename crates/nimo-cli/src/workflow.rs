@@ -3,7 +3,7 @@ use nimo_core::{Error, Project, Result, money::Usd};
 use nimo_production::{ProduceOptions, planner::PlanOptions};
 use nimo_provider::{
     openrouter::OpenRouter,
-    staging::{AssetStager, MockStager, S3Stager, UnavailableStager},
+    staging::{AssetStager, LocalStager, MockStager, S3Stager, UnavailableStager},
 };
 use serde_json::Value;
 use std::io::{IsTerminal, Write};
@@ -18,7 +18,13 @@ pub struct SpendArgs {
 pub struct ProduceArgs {
     #[arg(
         long,
-        help = "Experimental provider audio; voice identity and wording remain unverified"
+        help = "Explicit provider duration; any excess is trimmed from the tail for controlled/silent footage"
+    )]
+    pub generation_duration: Option<u32>,
+    #[arg(
+        long,
+        conflicts_with = "skip_dialogue",
+        help = "Provider-generated voices and ambience for review; custom voices are not used and wording/identity remain unverified"
     )]
     pub experimental_native_audio: bool,
     #[command(flatten)]
@@ -57,13 +63,87 @@ pub struct PlanArgs {
     #[arg(long)]
     pub replace_draft: bool,
 }
+#[derive(Debug, Clone, Args)]
+pub struct ReferenceArgs {
+    /// Create a first/last frame using this shot's approved visual masters and direction.
+    #[arg(long)]
+    pub shot: Option<String>,
+    #[arg(long)]
+    pub entity: String,
+    #[arg(long)]
+    pub role: String,
+    #[arg(long)]
+    pub prompt: String,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long = "source")]
+    pub sources: Vec<String>,
+    #[command(flatten)]
+    pub spend: SpendArgs,
+    #[arg(long)]
+    pub dry_run: bool,
+}
+pub async fn generate_reference(
+    project: &Project,
+    args: &ReferenceArgs,
+    json_mode: bool,
+) -> Result<Value> {
+    use nimo_provider::ModelProvider;
+    let provider = OpenRouter::from_env()?;
+    let delivery = stager(project, provider.fixture())?;
+    let mut options = nimo_production::references::Options {
+        parent_run_id: None,
+        shot: args.shot.clone(),
+        entity: args.entity.clone(),
+        role: args.role.clone(),
+        prompt: args.prompt.clone(),
+        sources: args.sources.clone(),
+        model: args.model.clone(),
+        budget: args.spend.budget_usd,
+        approved: args.spend.approve_spend,
+        dry_run: args.dry_run,
+        authorized_plan_hash: None,
+    };
+    if !options.dry_run {
+        let quote =
+            nimo_production::references::quote(project, &options, &provider, delivery.as_ref())
+                .await?;
+        options.authorized_plan_hash = Some(quote.plan_hash.clone());
+        options.approved = confirm(&args.spend, json_mode, &serde_json::to_value(quote)?)?;
+    }
+    nimo_production::references::generate(project, &options, &provider, delivery.as_ref()).await
+}
 pub fn stager(project: &Project, fixture: bool) -> Result<Box<dyn AssetStager>> {
     if fixture {
         return Ok(Box::new(MockStager));
     }
-    match S3Stager::from_config(&nimo_core::config::effective(Some(project))?)? {
-        Some(stager) => Ok(Box::new(stager)),
-        None => Ok(Box::new(UnavailableStager)),
+    let config = nimo_core::config::effective(Some(project))?;
+    // Legacy bucket configuration is an explicit S3 selection; credential presence alone is not.
+    let mode = config["delivery.mode"]["value"]
+        .as_str()
+        .unwrap_or_else(|| {
+            if config["staging.bucket"]["value"].is_string() {
+                "s3"
+            } else {
+                "local"
+            }
+        });
+    match mode {
+        "local" => Ok(Box::new(LocalStager)),
+        "none" => Ok(Box::new(UnavailableStager)),
+        "s3" => match S3Stager::from_config(&config)? {
+            Some(stager) => Ok(Box::new(stager)),
+            None => Err(Error::new(
+                4,
+                "ASSET_STAGING_UNAVAILABLE",
+                "S3 delivery was selected but no bucket is configured",
+            )),
+        },
+        _ => Err(Error::new(
+            2,
+            "INVALID_CONFIG_VALUE",
+            "delivery.mode must be local, s3, or none",
+        )),
     }
 }
 pub fn confirm(spend: &SpendArgs, json_mode: bool, notice: &Value) -> Result<bool> {
@@ -96,6 +176,7 @@ pub async fn produce(
     let stager = stager(project, provider.fixture())?;
     let engine = nimo_media::Ffmpeg::default();
     let mut options = ProduceOptions {
+        generation_duration: args.generation_duration,
         experimental_native_audio: args.experimental_native_audio,
         authorized_asset_hashes: None,
         authorized_plan_hash: None,

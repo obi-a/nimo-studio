@@ -8,6 +8,8 @@ pub mod money;
 pub mod project;
 pub mod scaffold;
 pub mod script;
+pub mod spatial;
+pub mod storage;
 
 pub use error::{Error, Result};
 pub use project::*;

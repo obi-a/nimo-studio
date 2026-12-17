@@ -1,4 +1,5 @@
 //! Deterministic, shell-free FFmpeg review assembly.
+pub mod spatial;
 use nimo_core::{
     Error, Project, Result,
     fs::{Lock, hash, safe_join, write_json},
@@ -21,6 +22,13 @@ pub struct Probe {
     pub height: u32,
     pub audio: bool,
     pub streams: Value,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioProbe {
+    pub duration_seconds: f64,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub codec: String,
 }
 pub trait MediaEngine {
     fn probe(&self, path: &Path) -> Result<Probe>;
@@ -49,6 +57,23 @@ impl Default for Ffmpeg {
                 .map(PathBuf::from)
                 .unwrap_or("ffprobe".into()),
         }
+    }
+}
+fn audio_format(path: &Path) -> Result<&'static str> {
+    let mut header = [0u8; 12];
+    let count = fs::File::open(path)?.read(&mut header)?;
+    if count >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WAVE" {
+        Ok("wav")
+    } else if count >= 3
+        && (&header[..3] == b"ID3" || (header[0] == 0xff && header[1] & 0xe0 == 0xe0))
+    {
+        Ok("mp3")
+    } else {
+        Err(Error::new(
+            2,
+            "INVALID_AUDIO_REFERENCE",
+            "Expected a WAV or MP3 recording",
+        ))
     }
 }
 fn run(command: &mut Command) -> Result<Vec<u8>> {
@@ -101,6 +126,97 @@ fn run(command: &mut Command) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 impl Ffmpeg {
+    /// Probe and decode a bounded local recording, without permitting network protocols.
+    pub fn inspect_audio(&self, path: &Path) -> Result<AudioProbe> {
+        let format = audio_format(path)?;
+        let probe = run(Command::new(&self.ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-f",
+                format,
+                "-show_streams",
+                "-show_format",
+                "-of",
+                "json",
+            ])
+            .arg(path))
+        .map_err(|_| {
+            Error::new(
+                8,
+                "INVALID_AUDIO_REFERENCE",
+                "Cannot decode recording; check the file and FFmpeg/ffprobe availability",
+            )
+        })?;
+        let value: Value = serde_json::from_slice(&probe)?;
+        let streams = value["streams"].as_array().ok_or_else(|| {
+            Error::new(
+                8,
+                "INVALID_AUDIO_REFERENCE",
+                "Recording has no audio stream",
+            )
+        })?;
+        if streams.len() != 1 || streams[0]["codec_type"] != "audio" {
+            return Err(Error::new(
+                8,
+                "INVALID_AUDIO_REFERENCE",
+                "Expected exactly one audio stream",
+            ));
+        }
+        let stream = &streams[0];
+        let result = AudioProbe {
+            duration_seconds: value["format"]["duration"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0),
+            sample_rate: stream["sample_rate"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            channels: stream["channels"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0),
+            codec: stream["codec_name"].as_str().unwrap_or("").into(),
+        };
+        if !result.duration_seconds.is_finite()
+            || result.duration_seconds <= 0.0
+            || result.sample_rate == 0
+            || result.channels == 0
+        {
+            return Err(Error::new(
+                8,
+                "INVALID_AUDIO_REFERENCE",
+                "Recording duration, sample rate, or channel count is invalid",
+            ));
+        }
+        run(Command::new(&self.ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-xerror",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-f",
+                format,
+                "-i",
+            ])
+            .arg(path)
+            .args(["-map", "0:a:0", "-f", "null", "-"]))
+        .map_err(|_| {
+            Error::new(
+                8,
+                "INVALID_AUDIO_REFERENCE",
+                "Recording failed full audio decoding",
+            )
+        })?;
+        Ok(result)
+    }
+
     pub fn available(&self) -> bool {
         Command::new(&self.ffmpeg)
             .arg("-version")
@@ -310,6 +426,8 @@ fn slate(path: &Path, label: &str) -> Result<()> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderReport {
+    #[serde(default)]
+    pub human_reviews: Vec<Value>,
     pub schema: String,
     pub scene_id: String,
     pub path: PathBuf,
@@ -352,7 +470,7 @@ pub fn render(
             .map(|s| media::take(project, scene, &s.take_id))
             .transpose()?;
         if let Some(take) = &take {
-            let path = safe_join(&project.root, &take.path)?;
+            let path = nimo_core::storage::resolve(project, &take.path)?;
             if !path.is_file() || hash(&path)? != take.sha256 {
                 return Err(Error::new(
                     8,
@@ -393,9 +511,36 @@ pub fn render(
     let output_parent = output
         .parent()
         .ok_or_else(|| Error::new(2, "UNSAFE_PATH", "Output needs a parent"))?;
+    // Estimate staging headroom from retained inputs; actual encoder writes still
+    // fail atomically if space runs out. This is not a compressed-size guarantee.
+    let input_bytes = inputs
+        .iter()
+        .flatten()
+        .try_fold(0u64, |sum, take| -> Result<u64> {
+            let length = fs::metadata(nimo_core::storage::resolve(project, &take.path)?)?.len();
+            sum.checked_add(length).ok_or_else(|| {
+                Error::new(
+                    8,
+                    "MEDIA_SIZE_OVERFLOW",
+                    "Render input size exceeds supported range",
+                )
+            })
+        })?;
+    let headroom = input_bytes
+        .checked_mul(3)
+        .and_then(|n| n.checked_add(64 * 1024 * 1024))
+        .ok_or_else(|| {
+            Error::new(
+                8,
+                "MEDIA_SIZE_OVERFLOW",
+                "Render staging estimate exceeds supported range",
+            )
+        })?;
+    nimo_core::storage::ensure_capacity(output_parent, headroom)?;
     fs::create_dir_all(output_parent)?;
     let stage = tempfile::tempdir_in(output_parent)?;
     let mut timeline = vec![];
+    let mut human_reviews = vec![];
     let mut warnings = vec![];
     let dialogue_issue = nimo_core::script::validate_assignment(
         &scene.document.metadata,
@@ -422,10 +567,103 @@ pub fn render(
     for (index, (shot, take)) in scene.shots.iter().zip(inputs).enumerate() {
         let normalized = stage.path().join(format!("clip{index:04}.mp4"));
         let (probe, take_id, take_hash) = if let Some(take) = take {
+            let spatial = nimo_core::spatial::resolve(project, scene, &shot.metadata)?;
+            let mut spatial_review = Value::Null;
+            if spatial.is_some() || !take.provenance["spatial"].is_null() {
+                let matches = serde_json::to_value(&spatial)? == take.provenance["spatial"];
+                let status = if matches {
+                    take.qc["checks"]["spatial"]
+                        .as_str()
+                        .unwrap_or("unmeasured")
+                } else {
+                    "layout_changed"
+                };
+                warnings.push(format!(
+                    "{} spatial continuity: {status}. Check set geography before approval.",
+                    shot.metadata.id
+                ));
+                spatial_review = json!({"status":status,"view":spatial.as_ref().map(|s| &s.view_id),"layout_matches_production":matches});
+            }
+            let reviews = media::reviews(project, &shot.metadata.id, &take.id)?;
+            let latest = reviews
+                .iter()
+                .rev()
+                .find(|record| record["current"] == true);
+            let findings = latest.map(|record| &record["review"]["findings"]);
+            let dialogue_failed = findings.is_some_and(|values| {
+                ["words", "speaker", "voice"]
+                    .iter()
+                    .any(|key| values[*key] == "fail")
+            });
+            if shot.metadata.has_dialogue() && dialogue_failed {
+                if !options.allow_partial {
+                    return Err(Error::new(
+                        8,
+                        "DIALOGUE_REVIEW_REJECTED",
+                        "Director review rejected this take's dialogue; select a reviewed performance or use an explicitly partial cut",
+                    ));
+                }
+                partial = true;
+                warnings.push(format!(
+                    "{} has rejected dialogue findings",
+                    shot.metadata.id
+                ));
+            }
+            let status = findings.map_or("unreviewed", |values| {
+                if values
+                    .as_object()
+                    .is_some_and(|values| values.values().any(|v| v == "fail"))
+                {
+                    "rejected"
+                } else if (shot.metadata.has_dialogue()
+                    && ["words", "speaker", "voice"]
+                        .iter()
+                        .any(|key| values[*key] == "not_applicable"))
+                    || values
+                        .as_object()
+                        .is_some_and(|values| values.values().any(|v| v == "uncertain"))
+                {
+                    "uncertain"
+                } else {
+                    "reviewed"
+                }
+            });
+            human_reviews.push(json!({"shot_id":shot.metadata.id,"take_id":take.id,"status":status,"evidence":latest,"selection_status":selections.selections.get(&shot.metadata.id).map(|s|s.status.as_str())}));
+            if !spatial_review.is_null()
+                && let Some(review) = human_reviews.last_mut()
+            {
+                review["spatial"] = spatial_review;
+            }
             fixture |= take.fixture;
-            let path = safe_join(&project.root, &take.path)?;
+            let path = nimo_core::storage::resolve(project, &take.path)?;
             let probe = engine.probe(&path)?;
             engine.decode(&path)?;
+            let editorial_duration = take
+                .provenance
+                .get("editorial_duration")
+                .and_then(Value::as_f64)
+                .unwrap_or(probe.duration_seconds);
+            if !editorial_duration.is_finite()
+                || editorial_duration <= 0.0
+                || editorial_duration > probe.duration_seconds + 0.25
+                || (take.provenance.get("editorial_duration").is_some()
+                    && (editorial_duration - shot.metadata.duration_seconds).abs() > 0.01)
+            {
+                return Err(Error::new(
+                    8,
+                    "INVALID_EDITORIAL_WINDOW",
+                    "Take editorial duration is invalid or differs from the source shot",
+                ));
+            }
+            if take.provenance["native_audio_experimental"] == true
+                && editorial_duration < probe.duration_seconds - 0.25
+            {
+                return Err(Error::new(
+                    8,
+                    "NATIVE_AUDIO_TRIM_UNVERIFIED",
+                    "Cannot trim native speech without verified dialogue coverage",
+                ));
+            }
             if (probe.duration_seconds - shot.metadata.duration_seconds).abs() > 0.25 {
                 warnings.push(format!(
                     "{} duration differs from requested duration; using actual {:.3}s",
@@ -449,6 +687,27 @@ pub fn render(
             if take.provenance["native_audio_experimental"] == true {
                 warnings.push("Experimental native audio: actor voice identity, wording, and lip sync are unverified".into());
             }
+            if !take.audio.is_empty()
+                && !shot.metadata.dialogue.is_empty()
+                && (take.audio.len() != shot.metadata.dialogue.len()
+                    || take
+                        .audio
+                        .iter()
+                        .zip(&shot.metadata.dialogue)
+                        .any(|(audio, turn)| {
+                            audio.speaker != turn.speaker
+                                || audio.transcript != turn.text
+                                || turn.offset_seconds.is_some_and(|offset| {
+                                    (offset - audio.offset_seconds).abs() > 0.001
+                                })
+                        }))
+            {
+                return Err(Error::new(
+                    8,
+                    "DIALOGUE_CHANGED",
+                    "Controlled performance no longer matches the canonical dialogue; select a newly reviewed take",
+                ));
+            }
             let mut command = Command::new(&engine.ffmpeg);
             command
                 .args([
@@ -466,10 +725,13 @@ pub fn render(
                 .arg(&path);
             let audio_filter;
             if take.audio.is_empty() {
-                if probe.audio {
+                if probe.audio && take.provenance["native_audio_experimental"] != false {
                     audio_filter =
                         "[0:a]aresample=48000,aformat=channel_layouts=stereo[a]".to_owned();
                 } else {
+                    if probe.audio && take.provenance["native_audio_experimental"] == false {
+                        warnings.push(format!("{}: embedded provider audio excluded because native audio was explicitly disabled",take.id));
+                    }
                     command.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
                     audio_filter = "[1:a]anull[a]".into();
                 }
@@ -477,7 +739,8 @@ pub fn render(
                 let mut filters = vec![];
                 let mut labels = String::new();
                 for (i, audio) in take.audio.iter().enumerate() {
-                    let path = safe_join(&project.root, &audio.path)?;
+                    let path = nimo_core::storage::resolve(project, &audio.path)?;
+                    fixture |= audio.fixture;
                     if hash(&path)? != audio.sha256
                         || !audio.offset_seconds.is_finite()
                         || audio.offset_seconds < 0.0
@@ -488,8 +751,23 @@ pub fn render(
                             "Audio bytes or timing invalid",
                         ));
                     }
+                    let recording = engine.inspect_audio(&path)?;
+                    if audio.offset_seconds + recording.duration_seconds > editorial_duration + 0.01
+                    {
+                        return Err(Error::new(
+                            8,
+                            "DIALOGUE_TIMING_OVERFLOW",
+                            "The editorial window would truncate controlled dialogue",
+                        ));
+                    }
                     command
-                        .args(["-protocol_whitelist", "file,pipe", "-f", "mp3", "-i"])
+                        .args([
+                            "-protocol_whitelist",
+                            "file,pipe",
+                            "-f",
+                            audio_format(&path)?,
+                            "-i",
+                        ])
                         .arg(path);
                     let offset = (audio.offset_seconds * 1000.0).round() as u64;
                     filters.push(format!("[{}:a]aresample=48000,loudnorm=I=-16:TP=-1.5:LRA=11,adelay={offset}|{offset}[a{i}]",i+1));
@@ -519,7 +797,7 @@ pub fn render(
                     "-map",
                     "[a]",
                     "-t",
-                    &probe.duration_seconds.to_string(),
+                    &editorial_duration.to_string(),
                     "-c:v",
                     "libx264",
                     "-preset",
@@ -599,6 +877,7 @@ pub fn render(
     warnings.sort();
     warnings.dedup();
     let report = RenderReport {
+        human_reviews,
         schema: "nimo-render/0.1".into(),
         scene_id: id.into(),
         path: output
@@ -740,7 +1019,21 @@ pub fn demo(
 }
 
 pub fn doctor(engine: &Ffmpeg) -> Value {
-    json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"ffmpeg":engine.available(),"openrouter_credentials_present":std::env::var_os("OPENROUTER_API_KEY").is_some(),"video_zdr_eligible":false,"notice":"OpenRouter asynchronous video is not zero-data-retention eligible. No files or private content are uploaded by doctor.","ffmpeg_hint":"Install FFmpeg and ffprobe on PATH, or set NIMO_FFMPEG and NIMO_FFPROBE"})
+    let available = engine.available();
+    let encoders = if available {
+        run(Command::new(&engine.ffmpeg).args(["-hide_banner", "-encoders"]))
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        None
+    };
+    let has = |name: &str| {
+        encoders.as_ref().is_some_and(|text| {
+            text.lines()
+                .any(|line| line.split_whitespace().nth(1) == Some(name))
+        })
+    };
+    json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"ffmpeg":available,"encoders_advertised":{"libx264":has("libx264"),"aac":has("aac")},"openrouter_credentials_present":std::env::var_os("OPENROUTER_API_KEY").is_some(),"video_zdr_eligible":false,"notice":"OpenRouter asynchronous video is not zero-data-retention eligible. No files or private content are uploaded by doctor.","ffmpeg_hint":"Install FFmpeg and ffprobe on PATH, or set NIMO_FFMPEG and NIMO_FFPROBE"})
 }
 
 #[cfg(test)]

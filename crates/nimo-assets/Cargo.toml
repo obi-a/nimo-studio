@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 nimo-core.workspace = true
+nimo-media.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
@@ -14,6 +15,8 @@ image.workspace = true
 sha2.workspace = true
 hex.workspace = true
 chrono.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 zip.workspace = true

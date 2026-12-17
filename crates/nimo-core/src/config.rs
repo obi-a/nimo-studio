@@ -39,6 +39,9 @@ const KEYS: &[&str] = &[
     "staging.endpoint",
     "staging.bucket",
     "staging.region",
+    "delivery.mode",
+    "storage.media_backend",
+    "storage.media_root",
 ];
 pub fn effective(project: Option<&Project>) -> Result<Value> {
     let mut result = json!({});
@@ -122,6 +125,15 @@ pub fn set(project: Option<&Project>, scope: &str, key: &str, value: &str) -> Re
             2,
             "INVALID_CONFIG_VALUE",
             "data_collection must be allow or deny",
+        ));
+    }
+    if (key == "delivery.mode" && !["local", "s3", "none"].contains(&value))
+        || (key == "storage.media_backend" && value != "local")
+    {
+        return Err(Error::new(
+            2,
+            "INVALID_CONFIG_VALUE",
+            "Choose delivery.mode local|s3|none; retained media currently uses the local backend",
         ));
     }
     let item = if field == "ignore" {

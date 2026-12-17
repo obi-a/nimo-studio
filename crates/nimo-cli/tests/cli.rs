@@ -99,6 +99,61 @@ fn json(out: &Output) -> Value {
         )
     })
 }
+
+#[test]
+fn pending_references_and_delivery_configuration_are_offline_and_explicit() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        run(dir.path(), &["new", "film", "--template", "demo"])
+            .status
+            .success()
+    );
+    let root = dir.path().join("film");
+    let out = run(&root, &["refs", "pending", "--json"]);
+    assert!(out.status.success());
+    assert!(!json(&out)["data"].as_array().unwrap().is_empty());
+    assert!(
+        run(
+            &root,
+            &[
+                "config",
+                "set",
+                "delivery.mode",
+                "local",
+                "--scope",
+                "project"
+            ]
+        )
+        .status
+        .success()
+    );
+    let out = run(&root, &["doctor", "--json"]);
+    assert!(out.status.success());
+    assert_eq!(json(&out)["data"]["cloud_storage_required"], false);
+    assert!(
+        json(&out)["data"]["delivery"]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("local files")
+    );
+    assert!(!root.join(".nimo").exists());
+    assert_eq!(
+        run(
+            &root,
+            &[
+                "config",
+                "set",
+                "delivery.mode",
+                "public-server",
+                "--scope",
+                "project"
+            ]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+}
 #[test]
 fn dry_run_and_resume_are_rejected_before_project_or_provider_access() {
     let dir = tempfile::tempdir().unwrap();
@@ -288,4 +343,55 @@ fn canon_approval_requires_director_flags_and_demo_is_not_live() {
         ],
     );
     assert_eq!(out.status.code(), Some(7));
+}
+
+#[test]
+fn spatial_inspection_is_local_and_layout_errors_block_production() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        run(dir.path(), &["new", "film", "--template", "demo"])
+            .status
+            .success()
+    );
+    let project = dir.path().join("film");
+    let args = [
+        "scene",
+        "spatial",
+        "SC001",
+        "--shot",
+        "SC001-SH002",
+        "--json",
+    ];
+    let first = json(&run(&project, &args));
+    assert_eq!(first["data"]["shots"][0]["status"], "not_configured");
+    let path = project.join("locations/harbor/spatial.yaml");
+    std::fs::write(
+        &path,
+        r#"
+schema: nimo-spatial/0.1
+location_id: harbor
+anchors: {desk: Fixed beside the office door}
+placements: {ada: desk}
+default_view: door
+views:
+  door: {direction: Across the office}
+"#,
+    )
+    .unwrap();
+    let inspection = run(&project, &args);
+    let data = &json(&inspection)["data"];
+    assert!(inspection.status.success());
+    assert_eq!(data["paid_jobs"], 0);
+    assert_eq!(data["shots"][0]["spatial"]["placements"]["ada"], "desk");
+    assert_eq!(data["shots"][0]["status"], "blocked");
+    assert!(!project.join(".nimo/state/runs").exists());
+    std::fs::write(path, "schema: unexpected\n").unwrap();
+    let invalid = run(&project, &["project", "validate", "--strict", "--json"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(
+        json(&invalid)
+            .to_string()
+            .contains("INVALID_SPATIAL_LAYOUT")
+    );
+    assert!(!run(&project, &args).status.success());
 }

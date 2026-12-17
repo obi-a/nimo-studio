@@ -2,6 +2,7 @@
 pub mod mock;
 pub mod openrouter;
 pub mod staging;
+pub mod video;
 use async_trait::async_trait;
 use nimo_core::{
     Error, Result,
@@ -94,47 +95,14 @@ impl ModelCaps {
                     raw.pointer("/supported_parameters/input_references/max")
                         .and_then(Value::as_u64)
                 })
-                .map(|n| n as usize),
+                .and_then(|n| usize::try_from(n).ok()),
             tool_calling: parameters.iter().any(|s| s == "tools"),
             generate_audio: raw["generate_audio"].as_bool().unwrap_or(false),
             raw,
         })
     }
     pub fn quote_video(&self, seconds: u32, resolution: &str, aspect: &str) -> Result<Usd> {
-        if self.kind != ModelKind::Video
-            || !self.durations.contains(&seconds)
-            || !self.resolutions.iter().any(|s| s == resolution)
-            || !self.aspect_ratios.iter().any(|s| s == aspect)
-        {
-            return Err(Error::new(
-                4,
-                "MODEL_INCOMPATIBLE",
-                "Video duration, resolution, or aspect ratio is unsupported",
-            ));
-        }
-        let skus = self.raw["pricing_skus"]
-            .as_object()
-            .ok_or_else(|| Error::new(6, "UNKNOWN_PRICING", "Model has no video pricing SKUs"))?;
-        if skus.is_empty() || skus.keys().any(|key| !key.starts_with("per-video-second")) {
-            return Err(Error::new(
-                6,
-                "UNKNOWN_PRICING",
-                "Video pricing units are unverified; refuse to guess the meaning of a SKU",
-            ));
-        }
-        skus.values()
-            .map(|v| {
-                price_times(
-                    v.as_str().ok_or_else(|| {
-                        Error::new(6, "UNKNOWN_PRICING", "Expected a decimal SKU price")
-                    })?,
-                    u64::from(seconds),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .max()
-            .ok_or_else(|| Error::new(6, "UNKNOWN_PRICING", "No bounded price"))
+        self.quote_video_with_inputs(seconds, resolution, aspect, 0)
     }
     pub fn quote_chat(&self, input_bytes: usize, max_tokens: u32) -> Result<Usd> {
         let prompt = self
@@ -166,6 +134,61 @@ impl ModelCaps {
     pub fn quote_speech(&self, characters: usize) -> Result<Usd> {
         let price=self.raw.pointer("/pricing/per_character").and_then(Value::as_str).ok_or_else(||Error::new(6,"UNKNOWN_PRICING","Speech pricing must declare verified per-character units; output-duration/token pricing requires an explicit bound"))?;
         price_times(price, characters as u64)
+    }
+    pub fn quote_image(&self) -> Result<Usd> {
+        self.quote_image_with_references(0)
+    }
+    pub fn quote_image_with_references(&self, references: usize) -> Result<Usd> {
+        if self.kind != ModelKind::Image {
+            return Err(Error::new(
+                4,
+                "MODEL_INCOMPATIBLE",
+                "Expected an image model",
+            ));
+        }
+        if let Some(endpoints) = self.raw["nimo_image_pricing"].as_array() {
+            return endpoints
+                .iter()
+                .map(|endpoint| {
+                    endpoint
+                        .as_array()
+                        .ok_or_else(|| {
+                            Error::new(6, "UNKNOWN_PRICING", "Invalid endpoint image pricing")
+                        })?
+                        .iter()
+                        .try_fold(Usd(0), |total, line| {
+                            let count = match line["billable"].as_str() {
+                                Some("output_image") => 1,
+                                Some("input_image" | "input_reference") => references as u64,
+                                _ => {
+                                    return Err(Error::new(
+                                        6,
+                                        "UNKNOWN_PRICING",
+                                        "Unknown image billing component",
+                                    ));
+                                }
+                            };
+                            let price = line["cost_usd"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| line["cost_usd"].to_string());
+                            if line["unit"] != "image" {
+                                return Err(Error::new(
+                                    6,
+                                    "UNKNOWN_PRICING",
+                                    "Only verified per-image units are bounded",
+                                ));
+                            }
+                            total.plus(price_times(&price, count)?)
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .max()
+                .ok_or_else(|| Error::new(6, "UNKNOWN_PRICING", "No endpoint price bounds"));
+        }
+        let price = self.raw.pointer("/pricing/per_image").and_then(Value::as_str).ok_or_else(|| Error::new(6,"UNKNOWN_PRICING","Image pricing needs verified total per-image units; token and megapixel pricing require separate bounds"))?;
+        price_times(price, 1)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +262,16 @@ pub struct ImageResult {
     pub media_type: String,
     pub usage: Value,
 }
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ImageRequest {
+    pub model: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_references: Vec<Value>,
+    pub n: u32,
+    #[serde(default)]
+    pub provider: Value,
+}
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     async fn bounded_model(&self, model: &ModelCaps) -> Result<ModelCaps> {
@@ -260,7 +293,7 @@ pub trait ModelProvider: Send + Sync {
     }
     async fn list_models(&self, kind: ModelKind) -> Result<Vec<ModelCaps>>;
     async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse>;
-    async fn generate_image(&self, request: &Value) -> Result<ImageResult>;
+    async fn generate_image(&self, request: &ImageRequest) -> Result<ImageResult>;
     async fn synthesize_speech(&self, request: &SpeechRequest) -> Result<AudioResult>;
     async fn submit_video(&self, request: &VideoRequest) -> Result<RemoteJob>;
     async fn poll_video(&self, id: &str) -> Result<RemoteStatus>;
@@ -296,4 +329,36 @@ pub async fn catalog(
     let snapshot = json!({"schema":"nimo-model-catalog/0.1","provider":provider.name(),"refreshed_at":chrono::Utc::now().to_rfc3339(),"kind":kind,"models":models});
     nimo_core::fs::write_json(&path, &snapshot, true)?;
     Ok(snapshot)
+}
+
+/// Explicitly refresh one model's endpoint bounds for subsequent offline quotes.
+pub async fn refresh_model(
+    provider: &dyn ModelProvider,
+    project: &nimo_core::Project,
+    kind: ModelKind,
+    id: &str,
+) -> Result<Value> {
+    let mut models = provider.list_models(kind).await?;
+    let index = models
+        .iter()
+        .position(|model| model.id == id)
+        .ok_or_else(|| {
+            Error::new(
+                4,
+                "MODEL_UNAVAILABLE",
+                "Model is absent from current discovery",
+            )
+        })?;
+    models[index] = provider.bounded_model(&models[index]).await?;
+    let selected = serde_json::to_value(&models[index])?;
+    let snapshot = json!({"schema":"nimo-model-catalog/0.1","provider":provider.name(),"refreshed_at":chrono::Utc::now().to_rfc3339(),"kind":kind,"models":models});
+    nimo_core::fs::write_json(
+        &nimo_core::fs::safe_join(
+            &project.root,
+            format!(".nimo/cache/models-{}.json", kind.name()),
+        )?,
+        &snapshot,
+        true,
+    )?;
+    Ok(selected)
 }

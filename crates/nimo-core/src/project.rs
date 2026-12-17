@@ -145,6 +145,8 @@ pub struct ShotMeta {
     pub vehicles: Vec<String>,
     #[serde(default)]
     pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_view: Option<String>,
     #[serde(default)]
     pub wardrobe: BTreeMap<String, String>,
     #[serde(default)]
@@ -185,6 +187,8 @@ pub struct Scene {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entity {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial: Option<crate::spatial::Layout>,
     pub directory: PathBuf,
     pub document: Document<EntityMeta>,
 }
@@ -388,6 +392,7 @@ impl Project {
                 let doc = relative.join(format!("{kind}.md"));
                 match read_document::<EntityMeta>(&project.root, &doc) {
                     Ok(document) => project.entities.push(Entity {
+                        spatial: None,
                         kind: kind.into(),
                         directory: relative,
                         document,
@@ -397,6 +402,24 @@ impl Project {
             }
         }
         safe_join(&project.root, &project.config.paths.canon)?;
+        for index in 0..project.entities.len() {
+            let entity = &project.entities[index];
+            if entity.kind == "location" {
+                match crate::spatial::load(
+                    &project,
+                    &entity.directory,
+                    &entity.document.metadata.id,
+                ) {
+                    Ok(layout) => project.entities[index].spatial = layout,
+                    Err(e) => project.diagnostic(
+                        "ERROR",
+                        &e.code,
+                        &e.message,
+                        entity.directory.join("spatial.yaml"),
+                    ),
+                }
+            }
+        }
         for path in sorted_dirs(&safe_join(&project.root, &project.config.paths.scenes)?)? {
             let relative = path
                 .strip_prefix(&project.root)
@@ -484,6 +507,9 @@ impl Project {
             let mut orders = BTreeSet::new();
             for shot in &scene.shots {
                 let m = &shot.metadata;
+                if let Err(e) = crate::spatial::resolve(self, scene, m) {
+                    diagnostics.push(("INVALID_SPATIAL_LAYOUT", e.message, shot.path.clone()));
+                }
                 if !valid_shot_id(&m.id)
                     || m.scene_id != *id
                     || !m.id.starts_with(&format!("{id}-SH"))

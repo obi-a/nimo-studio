@@ -33,11 +33,11 @@ The original demo produces visibly synthetic fixture clips and versioned, probea
 
 ## Paid production
 
-Configure `OPENROUTER_API_KEY` in the environment, discover current models, and approve real, rights-cleared references and voices. Private reference staging requires an independently configured S3-compatible bucket. Follow [provider setup and privacy](docs/providers.md) and the [manual canary procedure](docs/live-canary.md).
+Configure `OPENROUTER_API_KEY` in the environment, discover current models, and approve real, rights-cleared references and voices. Media storage defaults to the local filesystem, with configurable mounted-drive storage. Approved local images can be sent inline for image and compatible video generation; S3 delivery is optional. Refresh the chosen video's endpoint bounds before an offline quote. Follow [provider setup and compatibility limits](docs/providers.md), the [local production workflow](docs/local-production.md), and the [manual canary procedure](docs/live-canary.md).
 
 Interactive `nimo scene produce SCENE_ID --budget-usd CAP` shows its quote and requests explicit capped consent. Scripts also require `--approve-spend`. Planning and director inference count toward their explicit budgets; `--yes` never approves spending or canon. Unknown pricing/capabilities block requests. Interrupted acknowledged jobs resume using saved IDs without another purchase.
 
-Live OpenRouter generation, S3 staging, model billing, and voice fidelity have **not** been verified with paid requests. Controlled speech has a typed adapter and mock coverage; live production remains blocked until its endpoint pricing/voice bounds are verified. Lip sync is always `not_verified`. A submitted request is not a completed scene. See [release notes](docs/release-notes.md) for the current limits.
+Live OpenRouter generation, S3 staging, model billing, and voice fidelity have **not** been verified with paid requests. Import and approve externally prepared voice IDs, samples, and exact recorded performances. Approved performances can be assembled locally without synthesis; live speech synthesis remains blocked until its endpoint pricing/voice bounds are verified. Lip sync is always `not_verified`. A submitted request is not a completed scene. See [release notes](docs/release-notes.md) for the current limits.
 
 ## Documentation and verification
 
@@ -45,6 +45,7 @@ Live OpenRouter generation, S3 staging, model billing, and voice fidelity have *
 - [Director permissions](docs/agents-and-permissions.md), [costs and recovery](docs/costs-and-recovery.md)
 - [Troubleshooting](docs/troubleshooting.md), [release archives and platform checks](docs/release.md)
 - [Implementation status](docs/IMPLEMENTATION_STATUS.md), [original specification](NIMO_STUDIO_V0.1_IMPLEMENTATION_PLAN.md)
+- [Live production implementation plan](docs/LIVE_PRODUCTION_PLAN.md) — next milestones for local media with optional S3 delivery, imported provider-created or recorded voices, generated visual references, verified provider jobs, and a real scene review cut.
 
 Automated tests are offline and never use real provider credentials. Run:
 

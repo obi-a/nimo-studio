@@ -17,6 +17,11 @@ pub struct AgentArgs {
         help = "Grant one production invocation for this scene within the session cap"
     )]
     pub allow_production: Option<String>,
+    #[arg(
+        long,
+        help = "Grant one reference candidate for this entity within the session cap"
+    )]
+    pub allow_reference: Option<String>,
     #[arg(long)]
     pub session: Option<String>,
     #[arg(long)]
@@ -48,6 +53,9 @@ pub async fn agent(project: &Project, args: &AgentArgs, json_mode: bool) -> Resu
     if let Some(scene) = &args.allow_production {
         project.scene(scene)?;
     }
+    if let Some(entity) = &args.allow_reference {
+        project.entity(entity)?;
+    }
     if let Some(instruction) = &args.instruction {
         let approved = if std::io::stdin().is_terminal() && !json_mode {
             crate::workflow::confirm(
@@ -56,7 +64,7 @@ pub async fn agent(project: &Project, args: &AgentArgs, json_mode: bool) -> Resu
                     approve_spend: args.approve_spend,
                 },
                 json_mode,
-                &json!({"task":"Director agent session","provider":"OpenRouter","data_egress":"Instruction and relevant project context","budget_usd":args.budget_usd,"production_scene_grant":args.allow_production}),
+                &json!({"task":"Director agent session","provider":"OpenRouter","data_egress":"Instruction and relevant project context; approved visual inputs if reference generation is granted","budget_usd":args.budget_usd,"production_scene_grant":args.allow_production,"reference_entity_grant":args.allow_reference}),
             )?
         } else {
             args.approve_spend
@@ -121,7 +129,7 @@ pub async fn agent(project: &Project, args: &AgentArgs, json_mode: bool) -> Resu
                     approve_spend: false,
                 },
                 false,
-                &json!({"task":"Director session","provider":"OpenRouter","data_egress":"Your instructions and relevant project context","cap_usd":remaining,"production_scene_grant":args.allow_production}),
+                &json!({"task":"Director session","provider":"OpenRouter","data_egress":"Your instructions and relevant project context; approved visual inputs if reference generation is granted","cap_usd":remaining,"production_scene_grant":args.allow_production,"reference_entity_grant":args.allow_reference}),
             )?;
             if !approved {
                 continue;
@@ -169,6 +177,7 @@ async fn turn(
     nimo_agent::run(
         project,
         &nimo_agent::AgentOptions {
+            reference_entity_grant: args.allow_reference.clone(),
             instruction: instruction.into(),
             model: args.model.clone(),
             budget,

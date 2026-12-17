@@ -24,6 +24,8 @@ pub struct ShotDraft {
     pub vehicles: Vec<String>,
     #[serde(default)]
     pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_view: Option<String>,
     #[serde(default)]
     pub wardrobe: BTreeMap<String, String>,
     #[serde(default)]
@@ -34,13 +36,51 @@ pub struct ShotDraft {
     pub reference_requirements: Vec<ReferenceNeed>,
     pub direction: String,
 }
+fn check_views(project: &Project, scene: &Scene, shots: Vec<ShotDraft>) -> Result<Vec<ShotDraft>> {
+    for shot in &shots {
+        let location = shot
+            .location
+            .as_deref()
+            .or(scene.document.metadata.location.as_deref());
+        if let Some((layout, key)) = nimo_core::spatial::resolve_view(
+            project,
+            location,
+            shot.spatial_view.as_deref(),
+            &shot.vehicles,
+        )? {
+            layout.views[key].validate_pins(&shot.reference_requirements)?;
+        }
+    }
+    Ok(shots)
+}
+fn set_context(project: &Project, scene: &Scene) -> Result<String> {
+    let Some(id) = &scene.document.metadata.location else {
+        return Ok(String::new());
+    };
+    let Some(layout) = &project.entity(id)?.spatial else {
+        return Ok(String::new());
+    };
+    let mut scoped = layout.clone();
+    scoped
+        .placements
+        .retain(|key, _| scene.document.metadata.characters.contains(key));
+    scoped.views.retain(|_, v| {
+        v.references
+            .iter()
+            .all(|pin| pin.entity == *id || scene.document.metadata.vehicles.contains(&pin.entity))
+    });
+    Ok(format!(
+        "\nChoose spatial_view from these camera views. Respect fixed landmarks and placements.\n{}",
+        serde_json::to_string(&scoped)?
+    ))
+}
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proposal {
     shots: Vec<ShotDraft>,
 }
 pub fn schema() -> Value {
-    json!({"type":"object","additionalProperties":false,"required":["shots"],"properties":{"shots":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","required":["title","duration_seconds","direction"],"properties":{"title":{"type":"string"},"duration_seconds":{"type":"number"},"direction":{"type":"string"},"characters":{"type":"array","items":{"type":"string"}},"vehicles":{"type":"array","items":{"type":"string"}},"location":{"type":["string","null"]},"wardrobe":{"type":"object","additionalProperties":{"type":"string"}},"requires_dialogue":{"type":"boolean"},"dialogue":{"type":"array","items":{"type":"object","required":["speaker","text"],"properties":{"speaker":{"type":"string"},"text":{"type":"string"},"offset_seconds":{"type":["number","null"]}}}},"reference_requirements":{"type":"array","items":{"type":"object","required":["entity","role"],"properties":{"entity":{"type":"string"},"role":{"type":"string"},"asset_id":{"type":["string","null"]}}}}}}}}})
+    json!({"type":"object","additionalProperties":false,"required":["shots"],"properties":{"shots":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","required":["title","duration_seconds","direction"],"properties":{"title":{"type":"string"},"duration_seconds":{"type":"number"},"direction":{"type":"string"},"characters":{"type":"array","items":{"type":"string"}},"vehicles":{"type":"array","items":{"type":"string"}},"location":{"type":["string","null"]},"spatial_view":{"type":["string","null"]},"wardrobe":{"type":"object","additionalProperties":{"type":"string"}},"requires_dialogue":{"type":"boolean"},"dialogue":{"type":"array","items":{"type":"object","required":["speaker","text"],"properties":{"speaker":{"type":"string"},"text":{"type":"string"},"offset_seconds":{"type":["number","null"]}}}},"reference_requirements":{"type":"array","items":{"type":"object","required":["entity","role"],"properties":{"entity":{"type":"string"},"role":{"type":"string"},"asset_id":{"type":["string","null"]}}}}}}}}})
 }
 fn parse(
     response: &ChatResponse,
@@ -171,6 +211,8 @@ pub async fn plan(
             entity.document.metadata.id, entity.document.body
         ));
     }
+    let spatial_context = set_context(project, scene)?;
+    context.push_str(&spatial_context);
     if context.len() > 48 * 1024 {
         return Err(Error::new(
             4,
@@ -304,6 +346,7 @@ pub async fn plan(
         take_id: String::new(),
         request_hash: plan_hash,
         error: None,
+        error_context: Value::Null,
         audio: vec![],
     });
     persist(project, &run)?;
@@ -326,7 +369,9 @@ pub async fn plan(
         &scene.document.metadata,
         &scene.document.body,
         true,
-    ) {
+    )
+    .and_then(|drafts| check_views(project, scene, drafts))
+    {
         Ok(drafts) => drafts,
         Err(e) => return Err(failed(project, &mut run, e)),
     };
@@ -338,7 +383,10 @@ pub async fn plan(
     let current = Project::load(&project.root)?;
     let current_scene = current.scene(id)?;
     let selected = media::selections(&current, current_scene)?;
-    if serde_json::to_value(&current_scene.document)? != serde_json::to_value(&scene.document)? {
+    if serde_json::to_value(&current_scene.document)? != serde_json::to_value(&scene.document)?
+        || current.ensure_valid().is_err()
+        || set_context(&current, current_scene)? != spatial_context
+    {
         return Err(failed(
             project,
             &mut run,
@@ -366,6 +414,7 @@ pub async fn plan(
             characters: draft.characters,
             vehicles: draft.vehicles,
             location: draft.location,
+            spatial_view: draft.spatial_view,
             wardrobe: draft.wardrobe,
             requires_dialogue: draft.requires_dialogue,
             dialogue: draft.dialogue,
@@ -427,6 +476,7 @@ pub fn validate_proposal(project: &Project, id: &str, shots: Value) -> Result<Ve
         &scene.document.body,
         false,
     )
+    .and_then(|drafts| check_views(project, scene, drafts))
 }
 
 #[cfg(test)]

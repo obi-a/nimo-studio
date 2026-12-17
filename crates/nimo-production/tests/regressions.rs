@@ -68,6 +68,108 @@ fn paid_options() -> ProduceOptions {
     }
 }
 
+#[tokio::test]
+async fn mounted_local_media_is_used_for_generation_and_rendering_without_s3() {
+    let Some((_dir, p, engine, provider)) = fixture() else {
+        return;
+    };
+    let mounted = tempfile::tempdir().unwrap();
+    nimo_core::config::set(
+        Some(&p),
+        "project",
+        "storage.media_root",
+        mounted.path().to_str().unwrap(),
+    )
+    .unwrap();
+    let result = produce(
+        &p,
+        "SC001",
+        &paid_options(),
+        &provider,
+        &MockStager,
+        &engine,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["state"], "completed");
+    let takes = media::takes(&p, p.scene("SC001").unwrap()).unwrap();
+    assert_eq!(takes.len(), 2);
+    for take in takes {
+        assert!(take.fixture);
+        assert!(take.path.starts_with("media"));
+        let actual = nimo_core::storage::resolve(&p, &take.path).unwrap();
+        assert!(actual.starts_with(mounted.path()));
+        assert!(actual.is_file());
+        assert!(!p.root.join(&take.path).exists());
+    }
+    assert!(
+        p.root
+            .join(result["render"]["path"].as_str().unwrap())
+            .is_file()
+    );
+}
+
+#[tokio::test]
+async fn explicit_provider_duration_is_costed_and_trimmed_to_the_source_timeline() {
+    let Some((_dir, p, engine, provider)) = fixture() else {
+        return;
+    };
+    for shot in &p.scene("SC001").unwrap().shots {
+        let mut metadata = shot.metadata.clone();
+        metadata.duration_seconds = 1.0;
+        atomic_write(
+            &p.root.join(&shot.path),
+            &document_bytes(&metadata, &shot.body).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    let p = Project::load(&p.root).unwrap();
+    let result = produce(
+        &p,
+        "SC001",
+        &ProduceOptions {
+            generation_duration: Some(2),
+            ..paid_options()
+        },
+        &provider,
+        &MockStager,
+        &engine,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["state"], "completed");
+    assert!((result["render"]["duration_seconds"].as_f64().unwrap() - 2.0).abs() < 0.1);
+    for request in provider.submissions.lock().unwrap().iter() {
+        assert_eq!(request.duration, 2);
+    }
+    for shot in &p.scene("SC001").unwrap().shots {
+        assert_eq!(shot.metadata.duration_seconds, 1.0);
+    }
+    let before = provider.submissions.lock().unwrap().len();
+    let rejected = nimo_production::quote(
+        &p,
+        "SC001",
+        &ProduceOptions {
+            generation_duration: Some(2),
+            experimental_native_audio: true,
+            ..paid_options()
+        },
+        &provider,
+        &MockStager,
+        &engine,
+    )
+    .await
+    .unwrap();
+    assert!(
+        rejected
+            .blockers
+            .iter()
+            .any(|b| b["code"] == "NATIVE_AUDIO_TRIM_UNVERIFIED")
+    );
+    assert_eq!(provider.submissions.lock().unwrap().len(), before);
+}
+
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<String>> {
     fn visit(root: &Path, current: &Path, entries: &mut BTreeMap<PathBuf, Option<String>>) {
         for entry in fs::read_dir(current).unwrap() {
