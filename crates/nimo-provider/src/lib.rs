@@ -1,8 +1,10 @@
 //! Provider-neutral media and inference contracts. Spending is enforced by production services.
 pub mod mock;
 pub mod openrouter;
+pub mod performance_delivery;
 pub mod staging;
 pub mod video;
+pub mod voices;
 use async_trait::async_trait;
 use nimo_core::{
     Error, Result,
@@ -193,6 +195,9 @@ impl ModelCaps {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoRequest {
+    /// A verified, short-lived capability. Never include in saved requests or logs.
+    #[serde(skip)]
+    pub performance_reference: Option<performance_delivery::Reference>,
     pub model: String,
     pub prompt: String,
     pub duration: u32,

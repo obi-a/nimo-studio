@@ -22,6 +22,12 @@ pub struct AgentArgs {
         help = "Grant one reference candidate for this entity within the session cap"
     )]
     pub allow_reference: Option<String>,
+    /// Grant one original casting batch for this character within the session cap.
+    #[arg(long)]
+    pub allow_voice: Option<String>,
+    /// Grant one directed dialogue batch for this scene within the session cap.
+    #[arg(long)]
+    pub allow_performance: Option<String>,
     #[arg(long)]
     pub session: Option<String>,
     #[arg(long)]
@@ -50,6 +56,14 @@ pub async fn agent(project: &Project, args: &AgentArgs, json_mode: bool) -> Resu
             "--apply-proposal requires --session",
         ));
     }
+    if let Some(id) = &args.allow_voice
+        && project.entity(id)?.kind != "character"
+    {
+        return Err(Error::new(2, "INVALID_VOICE_ENTITY", "Choose a character"));
+    }
+    if let Some(id) = &args.allow_performance {
+        project.scene(id)?;
+    }
     if let Some(scene) = &args.allow_production {
         project.scene(scene)?;
     }
@@ -64,7 +78,7 @@ pub async fn agent(project: &Project, args: &AgentArgs, json_mode: bool) -> Resu
                     approve_spend: args.approve_spend,
                 },
                 json_mode,
-                &json!({"task":"Director agent session","provider":"OpenRouter","data_egress":"Instruction and relevant project context; approved visual inputs if reference generation is granted","budget_usd":args.budget_usd,"production_scene_grant":args.allow_production,"reference_entity_grant":args.allow_reference}),
+                &json!({"task":"Director agent session","provider":"OpenRouter","data_egress":"Instruction and relevant project context; approved visual inputs if reference generation is granted. Granted voice batches send design prompts and passages or directed dialogue to ElevenLabs.","voice_grant":args.allow_voice,"performance_grant":args.allow_performance,"budget_usd":args.budget_usd,"production_scene_grant":args.allow_production,"reference_entity_grant":args.allow_reference}),
             )?
         } else {
             args.approve_spend
@@ -129,7 +143,7 @@ pub async fn agent(project: &Project, args: &AgentArgs, json_mode: bool) -> Resu
                     approve_spend: false,
                 },
                 false,
-                &json!({"task":"Director session","provider":"OpenRouter","data_egress":"Your instructions and relevant project context; approved visual inputs if reference generation is granted","cap_usd":remaining,"production_scene_grant":args.allow_production,"reference_entity_grant":args.allow_reference}),
+                &json!({"task":"Director session","provider":"OpenRouter","data_egress":"Your instructions and relevant project context; approved visual inputs if reference generation is granted. Granted voice batches send design prompts and passages or directed dialogue to ElevenLabs.","voice_grant":args.allow_voice,"performance_grant":args.allow_performance,"cap_usd":remaining,"production_scene_grant":args.allow_production,"reference_entity_grant":args.allow_reference}),
             )?;
             if !approved {
                 continue;
@@ -178,6 +192,8 @@ async fn turn(
         project,
         &nimo_agent::AgentOptions {
             reference_entity_grant: args.allow_reference.clone(),
+            voice_grant: args.allow_voice.clone(),
+            performance_grant: args.allow_performance.clone(),
             instruction: instruction.into(),
             model: args.model.clone(),
             budget,

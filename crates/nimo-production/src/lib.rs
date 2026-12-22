@@ -1,8 +1,10 @@
 //! Bounded production orchestration and recoverable operation ledgers.
 pub mod ledger;
+mod performance_review;
 pub mod planner;
 pub mod references;
 pub mod spatial;
+pub mod voices;
 use ledger::Ledger;
 use nimo_assets::{Preflight, ResolvedReference};
 use nimo_core::{
@@ -24,6 +26,7 @@ use std::{fs, path::PathBuf, time::Duration};
 pub struct ProduceOptions {
     pub generation_duration: Option<u32>,
     pub experimental_native_audio: bool,
+    pub performance_reference: bool,
     pub authorized_asset_hashes: Option<Vec<String>>,
     pub authorized_plan_hash: Option<String>,
     pub parent_run_id: Option<String>,
@@ -243,6 +246,9 @@ pub async fn quote(
     stager: &dyn AssetStager,
     engine: &Ffmpeg,
 ) -> Result<Quote> {
+    if options.performance_reference {
+        performance_review::check_scope(project, id, options, provider)?;
+    }
     if options.experimental_native_audio && options.skip_dialogue {
         return Err(Error::new(
             2,
@@ -303,6 +309,11 @@ pub async fn quote(
     if options.experimental_native_audio {
         result.data_egress.push("Explicit native-audio review uses provider-generated voices instead of custom voice assignments. Voice identity, exact wording and lip sync require human review; custom voice approvals remain unchanged.".into());
     }
+    if options.performance_reference {
+        result
+            .data_egress
+            .push(nimo_provider::performance_delivery::DISCLOSURE.into());
+    }
     if !result.blockers.is_empty() {
         return Ok(result);
     }
@@ -353,7 +364,7 @@ pub async fn quote(
             result.blockers.push(json!({"code":"MODEL_DURATION_UNSUPPORTED","shot_id":resolved.shot_id,"message":"Provider requires integral seconds"}));
             continue;
         }
-        if options.experimental_native_audio
+        if (options.experimental_native_audio || options.performance_reference)
             && f64::from(duration) != shot.metadata.duration_seconds
         {
             result.blockers.push(json!({"code":"NATIVE_AUDIO_TRIM_UNVERIFIED","shot_id":resolved.shot_id,"message":"Use the exact editorial duration for native speech; automatic trimming cannot verify spoken-word coverage"}));
@@ -439,7 +450,11 @@ pub async fn quote(
                 .push(json!({"code":"ASSET_STAGING_UNAVAILABLE","shot_id":resolved.shot_id,"message":"Selected delivery does not have a verified input contract for this model; local storage remains available"}));
             continue;
         }
-        let shot_prompt = if options.skip_dialogue {
+        let shot_prompt = if options.performance_reference {
+            performance_review::direction(
+                project, scene, shot, &model, &supplied, frame_only, engine,
+            )?
+        } else if options.skip_dialogue {
             format!(
                 "VISUAL-ONLY SILENT TEST: no speech or dialogue audio. Preserve character, wardrobe and set. The script is retained for a later dialogue version.\n{}",
                 prompt(project, scene, shot)?
@@ -452,8 +467,10 @@ pub async fn quote(
         } else {
             prompt(project, scene, shot)?
         };
-        let native_audio = options.experimental_native_audio && !options.skip_dialogue;
+        let native_audio = (options.experimental_native_audio || options.performance_reference)
+            && !options.skip_dialogue;
         let request_bytes = serde_json::to_vec(&VideoRequest {
+            performance_reference: None,
             model: model.id.clone(),
             prompt: shot_prompt.clone(),
             duration,
@@ -463,7 +480,12 @@ pub async fn quote(
             frame_images: vec![],
             input_references: vec![],
         })?
-        .len();
+        .len()
+            + if options.performance_reference {
+                2048
+            } else {
+                0
+            };
         let inputs = supplied
             .iter()
             .map(|reference| {
@@ -519,7 +541,18 @@ pub async fn quote(
                             "Fixture recordings cannot establish production dialogue",
                         ));
                     }
-                    let offset = turn.offset_seconds.unwrap_or(cursor);
+                    let start = voices::performance_offset(&performance, turn);
+                    if let Some(g) = &performance.generation {
+                        let cues = voices::directions(project, scene)?;
+                        if voices::direction(&cues, &shot.metadata.id, index + 1) != g.direction {
+                            return Err(Error::new(
+                                4,
+                                "PERFORMANCE_CHANGED",
+                                "Review a new reading for updated performance direction",
+                            ));
+                        }
+                    }
+                    let offset = start.unwrap_or(cursor);
                     if offset + performance.duration_seconds > shot.metadata.duration_seconds {
                         return Err(Error::new(
                             4,
@@ -540,10 +573,22 @@ pub async fn quote(
                             provider: json!({}),
                         },
                         maximum: Usd(0),
-                        offset_seconds: turn.offset_seconds,
+                        offset_seconds: start,
                         performance: Some(performance),
                     });
                     continue;
+                }
+                if resolved.voices.iter().any(|v| {
+                    v.character_id == turn.speaker
+                        && v.extra
+                            .get("synthesis_backend")
+                            .is_some_and(|b| b == "elevenlabs")
+                }) {
+                    return Err(Error::new(
+                        4,
+                        "PERFORMANCE_APPROVAL_REQUIRED",
+                        "Approve the ElevenLabs reading before production",
+                    ));
                 }
                 if speech_models.is_none() {
                     speech_models = Some(if options.dry_run {
@@ -618,6 +663,13 @@ pub async fn quote(
                 });
             }
         }
+        if options.performance_reference && (audio.len() != 1 || audio[0].performance.is_none()) {
+            return Err(Error::new(
+                4,
+                "PERFORMANCE_APPROVAL_REQUIRED",
+                "Expected one approved performance",
+            ));
+        }
         let audio_max = audio
             .iter()
             .try_fold(Usd(0), |sum, a| sum.plus(a.maximum))?;
@@ -630,7 +682,9 @@ pub async fn quote(
             spatial: resolved.spatial.clone(),
             transmitted_references: supplied.iter().map(|r| r.asset.id.clone()).collect(),
             editorial_duration: shot.metadata.duration_seconds,
-            input_mode: if frame_only {
+            input_mode: if options.performance_reference {
+                nimo_provider::performance_delivery::MODE
+            } else if frame_only {
                 "frames"
             } else if resolved.references.is_empty() {
                 "text"
@@ -881,7 +935,11 @@ pub async fn produce(
             .push("Dialogue explicitly skipped; scene remains incomplete".into());
     }
     persist(project, &run)?;
-    let result = execute_run(project, &mut run, options, provider, stager, engine).await;
+    let result = if options.performance_reference {
+        performance_review::execute(project, &mut run, provider, stager, engine).await
+    } else {
+        execute_run(project, &mut run, options, provider, stager, engine).await
+    };
     match result {
         Ok(()) => Ok(serde_json::to_value(run)?),
         Err(e) => Err(failed(project, &mut run, e)),
@@ -1011,7 +1069,17 @@ async fn execute_run(
                 }
             }
             state(project, run, "generating_video")?;
-            if let Some(index) = submit(project, run, plan, audio, 1, provider, stager).await? {
+            if let Some(index) = submit(
+                project,
+                run,
+                plan,
+                VideoAudio::Overlay(audio),
+                1,
+                provider,
+                stager,
+            )
+            .await?
+            {
                 pending.push(index);
             }
         }
@@ -1038,7 +1106,7 @@ async fn execute_run(
                     project,
                     run,
                     plan,
-                    previous.audio,
+                    VideoAudio::Overlay(previous.audio),
                     previous.attempt + 1,
                     provider,
                     stager,
@@ -1102,13 +1170,18 @@ fn audio_duration(engine: &Ffmpeg, path: &std::path::Path) -> Result<f64> {
         .ok_or_else(|| Error::new(8, "AUDIO_PROBE_FAILED", "Audio duration unavailable"))
 }
 
+enum VideoAudio {
+    Overlay(Vec<AudioTrack>),
+    Reference(nimo_provider::performance_delivery::Reference),
+}
+
 /// Return a pollable job index, or None only after durably recording a missing
 /// acknowledgement with its full reservation. All other failures stop scheduling.
 async fn submit(
     project: &Project,
     run: &mut Run,
     plan: &PlannedShot,
-    audio: Vec<AudioTrack>,
+    audio: VideoAudio,
     attempt: u32,
     provider: &dyn ModelProvider,
     stager: &dyn AssetStager,
@@ -1117,7 +1190,12 @@ async fn submit(
     for reference in &plan.references {
         nimo_assets::verify(project, &reference.entity, &reference.asset)?;
     }
+    let (audio, performance_reference) = match audio {
+        VideoAudio::Overlay(tracks) => (tracks, None),
+        VideoAudio::Reference(reference) => (vec![], Some(reference)),
+    };
     let mut request = VideoRequest {
+        performance_reference,
         model: plan.model.id.clone(),
         prompt: plan.prompt.clone(),
         duration: plan.duration,
@@ -1318,6 +1396,10 @@ async fn complete(
                     run.warnings.push(format!("{} contains an embedded audio stream although native audio was disabled. Its source bytes are retained; review renders exclude embedded provider audio.", job.take_id));
                 }
                 let mut qc = json!({"schema":"nimo-qc/0.1","shot_id":job.shot_id,"take_id":job.take_id,"checks":{"decodable":if decodable{"pass"}else{"fail"},"duration":if duration_ok{"pass"}else{"fail"},"dimensions":if dimensions_ok{"pass"}else{"fail"},"native_audio":if audio_ok{"pass"}else{"fail"},"face_consistency":"uncertain","dialogue_wording":"not_tested","lip_sync":"not_verified"},"selection":if valid{"provisional"}else{"rejected"},"fixture":provider.fixture(),"warnings":["Human continuity and performance review required"]});
+                let review_only = plan.input_mode == nimo_provider::performance_delivery::MODE;
+                if review_only && valid {
+                    qc["selection"] = json!("candidate");
+                }
                 if let Some(layout) = &plan.spatial {
                     let evidence = if valid {
                         spatial::check(
@@ -1353,6 +1435,9 @@ async fn complete(
                     provenance: json!({"run_id":run.run_id,"job_id":job.id,"remote_id":remote,"request_hash":job.request_hash,"references":plan.references,"transmitted_references":plan.transmitted_references,"model":plan.model.id,"native_audio_experimental":plan.native_audio,"voice_targets":plan.voice_targets,"performances":plan.audio.iter().filter_map(|a|a.performance.as_ref()).collect::<Vec<_>>(),"editorial_duration":if plan.editorial_duration > 0.0 {plan.editorial_duration} else {f64::from(plan.duration)}}),
                     qc: qc.clone(),
                 };
+                if review_only {
+                    take.provenance["performance_reference"] = json!(plan.input_mode);
+                }
                 if let Some(layout) = &plan.spatial {
                     take.provenance["spatial"] = serde_json::to_value(layout)?;
                 }
@@ -1375,11 +1460,14 @@ async fn complete(
                     write_json(&qc_path, &qc, false)?;
                 }
                 if valid {
-                    state(project, run, "selecting")?;
-                    if !media::selections(project, scene)?
-                        .selections
-                        .get(&job.shot_id)
-                        .is_some_and(|s| s.status == "approved")
+                    if !review_only {
+                        state(project, run, "selecting")?;
+                    }
+                    if !review_only
+                        && !media::selections(project, scene)?
+                            .selections
+                            .get(&job.shot_id)
+                            .is_some_and(|s| s.status == "approved")
                     {
                         media::select(project, &job.shot_id, &job.take_id, "provisional")?;
                     }
@@ -1568,7 +1656,12 @@ pub async fn resume(
     if let Some(error) = unresolved_video_error(&run) {
         return Err(failed(project, &mut run, error));
     }
-    finalize(project, &mut run, engine, false, false)?;
+    let candidate = run
+        .quote
+        .shots
+        .iter()
+        .any(|s| s.input_mode == nimo_provider::performance_delivery::MODE);
+    finalize(project, &mut run, engine, candidate, false)?;
     Ok(serde_json::to_value(run)?)
 }
 fn check_cancel(project: &Project, run: &Run) -> Result<()> {
@@ -1645,6 +1738,24 @@ pub fn costs(project: &Project, scene: Option<&str>) -> Result<Value> {
             }
         }
     }
+    let voice_runs = voices::runs(project)?
+        .into_iter()
+        .filter(|r| scene.is_none_or(|s| r.quote.task.scene() == Some(s)))
+        .collect::<Vec<_>>();
+    for run in &voice_runs {
+        if run.quote.fixture {
+            fixture_usd = fixture_usd.plus(run.ledger.committed()?)?;
+            continue;
+        }
+        for operation in &run.ledger.operations {
+            if let Some(actual) = operation.provider_reported_actual {
+                reported = reported.plus(actual)?
+            } else {
+                reserved = reserved.plus(operation.reserved)?;
+                unknown += 1
+            }
+        }
+    }
     let mut agent_sessions = vec![];
     let reference_runs = if scene.is_none() {
         references::runs(project)?
@@ -1677,6 +1788,13 @@ pub fn costs(project: &Project, scene: Option<&str>) -> Result<Value> {
                         serde_json::from_slice(&fs::read(safe_join(&project.root, path)?)?)?;
                     let ledger: Ledger = serde_json::from_value(value["ledger"].clone())?;
                     for operation in &ledger.operations {
+                        if operation.kind == "voice_allocation"
+                            && voice_runs
+                                .iter()
+                                .any(|r| r.parent_operation_id.as_deref() == Some(&operation.id))
+                        {
+                            continue;
+                        }
                         if operation.kind == "production_allocation" {
                             continue;
                         }
@@ -1708,7 +1826,7 @@ pub fn costs(project: &Project, scene: Option<&str>) -> Result<Value> {
         }
     }
     Ok(
-        json!({"reported_actual_usd":reported,"fixture_accounting_usd":fixture_usd,"reserved_or_unknown_usd":reserved,"unknown_operations":unknown,"reference_runs":reference_runs,"agent_sessions":agent_sessions,"runs":runs.iter().map(|r|json!({"run_id":r.run_id,"scene_id":r.scene_id,"ledger":r.ledger})).collect::<Vec<_>>()}),
+        json!({"reported_actual_usd":reported,"fixture_accounting_usd":fixture_usd,"reserved_or_unknown_usd":reserved,"unknown_operations":unknown,"reference_runs":reference_runs,"voice_runs":voice_runs.iter().map(voices::Run::summary).collect::<Vec<_>>(),"agent_sessions":agent_sessions,"runs":runs.iter().map(|r|json!({"run_id":r.run_id,"scene_id":r.scene_id,"ledger":r.ledger})).collect::<Vec<_>>()}),
     )
 }
 

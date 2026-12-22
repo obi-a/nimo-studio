@@ -1,4 +1,4 @@
-//! Externally prepared, exact scripted performances; no voice authoring or synthesis.
+//! Exact scripted performances from recordings or reviewed synthesis.
 use crate::{Actor, Voice, approval, rights_ok};
 use nimo_core::{
     Error, Project, Result,
@@ -11,6 +11,34 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Generation {
+    pub run_id: String,
+    pub operation_id: String,
+    pub variant: u32,
+    pub provider: String,
+    pub model: String,
+    pub voice_id: String,
+    pub direction: Direction,
+    pub request_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Direction {
+    #[serde(default)]
+    pub emotion: Option<String>,
+    #[serde(default)]
+    pub delivery: Option<String>,
+    #[serde(default)]
+    pub speed: Option<f64>,
+    #[serde(default)]
+    pub offset_seconds: Option<f64>,
+    #[serde(default)]
+    pub target_seconds: Option<f64>,
+    #[serde(default)]
+    pub pause_after_words: Vec<usize>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Performance {
     pub schema: String,
@@ -28,15 +56,17 @@ pub struct Performance {
     pub rights: String,
     pub fixture: bool,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<Generation>,
     pub status: String,
     pub created_at: String,
     pub approved_at: Option<String>,
 }
 
-fn voice_hash(voice: &Voice) -> Result<String> {
+pub fn voice_hash(voice: &Voice) -> Result<String> {
     Ok(hash_bytes(&serde_json::to_vec(voice)?))
 }
-fn script(project: &Project, shot: &str, turn: usize) -> Result<(String, String, String, f64)> {
+pub fn script(project: &Project, shot: &str, turn: usize) -> Result<(String, String, String, f64)> {
     let (_, shot) = project.shot(shot)?;
     let dialogue = turn
         .checked_sub(1)
@@ -84,6 +114,18 @@ pub fn import(
     rights: &str,
     fixture: bool,
 ) -> Result<Performance> {
+    register(project, shot, turn, source, rights, fixture, None)
+}
+
+pub fn register(
+    project: &Project,
+    shot: &str,
+    turn: usize,
+    source: &Path,
+    rights: &str,
+    fixture: bool,
+    generation: Option<Generation>,
+) -> Result<Performance> {
     project.ensure_valid()?;
     let (speaker, transcript, script_sha256, duration) = script(project, shot, turn)?;
     let voice = crate::voice(project, &speaker)?;
@@ -113,7 +155,7 @@ pub fn import(
     snapshot.write_all(&bytes)?;
     snapshot.flush()?;
     let audio = nimo_media::Ffmpeg::default().inspect_audio(snapshot.path())?;
-    if audio.duration_seconds > duration {
+    if generation.is_none() && audio.duration_seconds > duration {
         return Err(Error::new(
             4,
             "DIALOGUE_TIMING_OVERFLOW",
@@ -140,6 +182,25 @@ pub fn import(
     } else {
         atomic_write(&output, &bytes, false)?;
     }
+    if let Some(g) = &generation
+        && let Some(record) = list(project, Some(shot), false)?.into_iter().find(|p| {
+            p.generation
+                .as_ref()
+                .is_some_and(|prev| prev.operation_id == g.operation_id)
+        })
+    {
+        if record.sha256 != digest
+            || record.turn != turn
+            || record.fixture != (fixture || voice.fixture)
+        {
+            return Err(Error::new(
+                4,
+                "PERFORMANCE_CHANGED",
+                "Previously registered generation differs",
+            ));
+        }
+        return Ok(record);
+    }
     let performance = Performance {
         schema: "nimo-performance/0.1".into(),
         id: format!("performance-{}", uuid::Uuid::new_v4()),
@@ -154,7 +215,13 @@ pub fn import(
         duration_seconds: audio.duration_seconds,
         rights: rights.into(),
         fixture: fixture || voice.fixture,
-        source: "externally-recorded-scripted-performance".into(),
+        source: if generation.is_some() {
+            "generated-scripted-performance"
+        } else {
+            "externally-recorded-scripted-performance"
+        }
+        .into(),
+        generation,
         status: "candidate".into(),
         created_at: chrono::Utc::now().to_rfc3339(),
         approved_at: None,
@@ -226,6 +293,45 @@ pub fn list(project: &Project, shot: Option<&str>, pending: bool) -> Result<Vec<
             }
         }
     }
+    for scene in &project.scenes {
+        let dir = scene
+            .directory
+            .join("production/performances/scene-approvals");
+        let root = safe_join(&project.root, &dir)?;
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(root)? {
+            let name = entry?.file_name();
+            if !Path::new(&name).extension().is_some_and(|s| s == "json") {
+                continue;
+            }
+            let batch: Vec<Performance> =
+                serde_json::from_slice(&fs::read(safe_join(&project.root, dir.join(name))?)?)?;
+            for p in batch {
+                if p.status != "approved"
+                    || p.approved_at.is_none()
+                    || !scene.shots.iter().any(|s| s.metadata.id == p.shot_id)
+                {
+                    return Err(Error::new(
+                        2,
+                        "INVALID_PERFORMANCE",
+                        "Invalid scene approval",
+                    ));
+                }
+                if let Some(current) = records
+                    .iter_mut()
+                    .find(|c| c.id == p.id && c.shot_id == p.shot_id)
+                    && p.approved_at > current.approved_at
+                {
+                    *current = p
+                }
+            }
+        }
+    }
+    if pending {
+        records.retain(|p| p.status == "candidate");
+    }
     records.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     Ok(records)
 }
@@ -250,6 +356,19 @@ pub fn verify(project: &Project, record: &Performance) -> Result<()> {
         || !record.duration_seconds.is_finite()
         || record.duration_seconds <= 0.0
         || record.duration_seconds > duration
+        || (voice.fixture && !record.fixture)
+        || record.generation.as_ref().is_some_and(|g| {
+            voice.voice.as_ref() != Some(&g.voice_id)
+                || voice.model != g.model
+                || voice
+                    .extra
+                    .get("synthesis_backend")
+                    .and_then(|v| v.as_str())
+                    != Some(&g.provider)
+                || g.direction.offset_seconds.is_some_and(|v| {
+                    !v.is_finite() || v < 0.0 || v + record.duration_seconds > duration
+                })
+        })
         || hash(&path)? != record.sha256
     {
         return Err(Error::new(
@@ -289,6 +408,19 @@ pub fn approve(project: &Project, id: &str, actor: Actor, confirmed: bool) -> Re
         format!(".nimo/state/performance-{}.lock", record.shot_id),
     )?)?;
     verify(project, &record)?;
+    let (_, shot) = project.shot(&record.shot_id)?;
+    if shot.metadata.dialogue[record.turn - 1]
+        .offset_seconds
+        .unwrap_or(0.0)
+        + record.duration_seconds
+        > shot.metadata.duration_seconds
+    {
+        return Err(Error::new(
+            4,
+            "DIALOGUE_TIMING_OVERFLOW",
+            "Performance does not fit its shot",
+        ));
+    }
     if !rights_ok(&record.rights) {
         return Err(Error::new(
             7,
@@ -316,4 +448,70 @@ pub fn approve(project: &Project, id: &str, actor: Actor, confirmed: bool) -> Re
         false,
     )?;
     Ok(record)
+}
+
+/// Commit all reviewed readings in one immutable write. The caller binds these to a verified WAV.
+pub fn approve_batch(
+    project: &Project,
+    scene: &nimo_core::Scene,
+    preview_id: &str,
+    records: &[Performance],
+    actor: Actor,
+    confirmed: bool,
+) -> Result<()> {
+    approval(actor, confirmed)?;
+    if !nimo_core::project::valid_slug(preview_id) || records.is_empty() {
+        return Err(Error::new(
+            2,
+            "INVALID_PREVIEW",
+            "Expected a scene preview ID and its readings",
+        ));
+    }
+    let mut locks = vec![];
+    let mut approvals = vec![];
+    let mut iter = records.iter();
+    for shot in &scene.shots {
+        if shot.metadata.dialogue.is_empty() {
+            continue;
+        }
+        locks.push(Lock::acquire(&safe_join(
+            &project.root,
+            format!(".nimo/state/performance-{}.lock", shot.metadata.id),
+        )?)?);
+        for i in 1..=shot.metadata.dialogue.len() {
+            let expected = iter
+                .next()
+                .ok_or_else(|| Error::new(4, "DIALOGUE_MISSING", "Incomplete preview"))?;
+            let mut current = find(project, &expected.id)?;
+            verify(project, &current)?;
+            if current.shot_id != shot.metadata.id
+                || current.turn != i
+                || !rights_ok(&current.rights)
+                || !matches!(current.status.as_str(), "candidate" | "approved")
+                || serde_json::to_value(&current)? != serde_json::to_value(expected)?
+            {
+                return Err(Error::new(
+                    4,
+                    "PREVIEW_CHANGED",
+                    "Reviewed performances have changed or lack rights",
+                ));
+            }
+            current.status = "approved".into();
+            current.approved_at = Some(chrono::Utc::now().to_rfc3339());
+            approvals.push(current);
+        }
+    }
+    if iter.next().is_some() {
+        return Err(Error::new(4, "INVALID_PREVIEW", "Extra preview readings"));
+    }
+    write_json(
+        &safe_join(
+            &project.root,
+            scene.directory.join(format!(
+                "production/performances/scene-approvals/{preview_id}.json"
+            )),
+        )?,
+        &approvals,
+        false,
+    )
 }

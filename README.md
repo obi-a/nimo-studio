@@ -35,6 +35,10 @@ The original demo produces visibly synthetic fixture clips and versioned, probea
 
 Define a reusable set layout in `spatial.yaml` next to a project's `location.md`. Each camera view can pin approved references and describe where characters and landmarks belong. With a layout in place, `nimo scene spatial SCENE_ID` shows the resolved views. Add `--check` to compare visible landmarks in selected takes against a pinned reference using local FFmpeg. The check helps flag drift for director review. [Set layout format and examples](docs/project-format-v0.1.md#spatial-continuity)
 
+## Headless voice casting
+
+Ask the director to generate original character auditions with `--allow-voice CHARACTER_ID`, or use `nimo voice generate` directly. Listen to a local WAV, approve a voice, then audition expressive readings on the scene timeline before purchasing video. The ElevenLabs adapter requires account-specific rate ceilings and has been tested offline. [Setup, direction and review](docs/voices.md)
+
 ## Paid production
 
 Set `OPENROUTER_API_KEY` in the environment. With direnv configured for your shell, put the key in the ignored `.env` file at the root of this checkout and run `direnv allow` there to load it into your shell.

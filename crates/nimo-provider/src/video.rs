@@ -120,6 +120,27 @@ fn component(price: &Value, count: u64, cents: bool) -> Result<Usd> {
 }
 
 impl ModelCaps {
+    /// The reviewed Wan revision accepts one MP3 alongside still references.
+    /// It bills output seconds and input *video* seconds. Audio has no extra
+    /// SKU. Any change in billing units must be reviewed before a purchase.
+    pub fn supports_performance_reference(&self) -> bool {
+        reviewed_wan(self)
+            && self.generate_audio
+            && self.raw["nimo_video_endpoint_bound"]["endpoint_tag"] == "alibaba"
+            && self.raw["input_modalities"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "audio"))
+            && self.raw["pricing_skus"].as_object().is_some_and(|skus| {
+                skus.contains_key("duration_seconds_1080p")
+                    && skus.keys().all(|key| {
+                        ["480p", "720p", "1080p"].iter().any(|r| {
+                            key == &format!("duration_seconds_{r}")
+                                || key == &format!("input_video_seconds_{r}")
+                        })
+                    })
+            })
+    }
+
     /// Quote text and still images only. Image fees include frames as well as references.
     /// Bound all supported output variants without assuming discounts or free allowances.
     pub fn quote_video_with_inputs(
@@ -249,6 +270,37 @@ impl ModelCaps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn performance_quote_is_bound_to_the_reviewed_endpoint_and_units() {
+        let mut model = openrouter_model(json!({
+            "id":"alibaba/wan-3.0","canonical_slug":"alibaba/wan-3.0-20260824",
+            "generate_audio":true,"supported_resolutions":["1080p"],
+            "supported_aspect_ratios":["16:9"],"supported_durations":[9],
+            "input_modalities":[{"type":"image"},{"type":"audio"}],
+            "pricing_skus":{"duration_seconds_1080p":"0.2","input_video_seconds_1080p":"0.2"}
+        }))
+        .unwrap();
+        assert!(!model.supports_performance_reference());
+        model.raw["nimo_video_endpoint_bound"] = json!({"endpoint_tag":"alibaba"});
+        assert!(model.supports_performance_reference());
+        assert_eq!(
+            model
+                .quote_video_with_inputs(9, "1080p", "16:9", 3)
+                .unwrap(),
+            Usd(1_800_000)
+        );
+        let mut no_audio = model.clone();
+        no_audio.raw["input_modalities"] = json!([{"type":"image"}]);
+        assert!(!no_audio.supports_performance_reference());
+        model.raw["pricing_skus"]["input_audio_seconds"] = json!("0.1");
+        assert!(!model.supports_performance_reference());
+        assert!(
+            model
+                .quote_video_with_inputs(9, "1080p", "16:9", 3)
+                .is_err()
+        );
+    }
 
     fn raw(prices: Value) -> Value {
         json!({"id":"fixture/video", "supported_durations":[6], "supported_resolutions":["1080p"], "supported_aspect_ratios":["16:9"], "pricing_skus": prices})

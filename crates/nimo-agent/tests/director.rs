@@ -270,3 +270,48 @@ async fn tool_loops_are_bounded() {
     assert_eq!(error.code, "AGENT_TOOL_LIMIT");
     assert_eq!(error.context["tool_events"].as_array().unwrap().len(), 12);
 }
+
+#[tokio::test]
+async fn performance_direction_proposals_preserve_the_script_and_require_confirmation() {
+    let (_dir, p, provider) = setup();
+    let scene = &p.scenes[0];
+    for relative in [&scene.document.path, &scene.shots[1].path] {
+        let file = p.root.join(relative);
+        let before = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(file,before.replace("requires_dialogue: false","requires_dialogue: true\ndialogue: [{speaker: ada, text: 'Our original test line.'}]")).unwrap();
+    }
+    let p = Project::load(&p.root).unwrap();
+    let doc = p.root.join(&p.scenes[0].document.path);
+    let original = std::fs::read(&doc).unwrap();
+    let args = json!({"scene_id":"SC001","directions":[{"shot":"SC001-SH002","turn":1,"direction":{"emotion":"warm","pause_after_words":[2]}}]});
+    provider.chat_responses.lock().unwrap().extend([
+        response("one", Some(("propose_performance_direction", args))),
+        response("two", None),
+    ]);
+    let out = run(
+        &p,
+        &AgentOptions {
+            instruction: "Direct a TEST FIXTURE scene".into(),
+            approved: true,
+            budget: Some(Usd(1_000_000)),
+            ..Default::default()
+        },
+        &provider,
+        &MockStager,
+    )
+    .await
+    .unwrap();
+    let event = &out["tool_events"][0]["result"]["data"];
+    let session = event["session_id"].as_str().unwrap();
+    let id = event["proposal_id"].as_str().unwrap();
+    let target = p
+        .root
+        .join(&p.scenes[0].directory)
+        .join("performances.json");
+    assert!(!target.exists());
+    assert!(apply_proposal(&p, session, id, true, nimo_assets::Actor::Agent).is_err());
+    assert!(apply_proposal(&p, session, id, false, nimo_assets::Actor::Director).is_err());
+    apply_proposal(&p, session, id, true, nimo_assets::Actor::Director).unwrap();
+    assert!(target.exists());
+    assert_eq!(std::fs::read(doc).unwrap(), original);
+}

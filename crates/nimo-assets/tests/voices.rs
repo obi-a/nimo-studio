@@ -371,6 +371,52 @@ fn imported_recordings_preserve_source_and_require_director_approval() {
 }
 
 #[test]
+fn retired_audition_stays_in_history_and_reserves_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("film");
+    nimo_core::scaffold::create("Casting TEST FIXTURE", "demo", Some(&root), false, false).unwrap();
+    let project = Project::load(&root).unwrap();
+    let import = || {
+        voices::import(
+            &project,
+            "ada",
+            ImportOptions {
+                file: None,
+                model: Some("fixture"),
+                provider: "fixture",
+                voice_id: Some("fixture-voice"),
+                rights: "original-fiction",
+                transcript: None,
+                fixture: true,
+            },
+        )
+        .unwrap()
+    };
+    let mut first = import();
+    let id = "ada-voice-v001";
+    let path = root.join(format!("characters/ada/voices/candidates/{id}.yaml"));
+    first.extra.insert(
+        "sample".into(),
+        serde_json::json!({"path":"characters/ada/voices/recordings/missing.mp3","sha256":"fixture"}),
+    );
+    fs::write(&path, serde_saphyr::to_string(&first).unwrap()).unwrap();
+    // Losing a file alone must never count as a casting decision.
+    assert_eq!(voices::list(&project, None, true).unwrap().len(), 1);
+    assert!(
+        nimo_assets::validate_library(&project)
+            .iter()
+            .any(|d| d.code == "VOICE_REFERENCE_CHANGED")
+    );
+    first.status = "deprecated".into();
+    fs::write(&path, serde_saphyr::to_string(&first).unwrap()).unwrap();
+    assert!(voices::list(&project, None, true).unwrap().is_empty());
+    assert!(voices::list(&project, None, false).unwrap().is_empty());
+    assert_eq!(voices::find(&project, id).unwrap().status, "deprecated");
+    assert!(voices::approve(&project, id, Actor::Director, true).is_err());
+    assert_eq!(import().extra["asset_id"], "ada-voice-v002");
+}
+
+#[test]
 fn listening_sample_is_not_implicitly_a_cloning_reference() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("TEST-FIXTURE.wav");

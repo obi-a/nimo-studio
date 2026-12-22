@@ -9,6 +9,7 @@ use wiremock::{
 };
 fn video() -> VideoRequest {
     VideoRequest {
+        performance_reference: None,
         model: "test/video".into(),
         prompt: "Original test scene".into(),
         duration: 2,

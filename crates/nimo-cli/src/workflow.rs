@@ -14,6 +14,12 @@ pub struct SpendArgs {
     #[arg(long)]
     pub approve_spend: bool,
 }
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum AudioHost {
+    #[value(name = "tmp0.cc")]
+    Tmp0,
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct ProduceArgs {
     #[arg(
@@ -27,6 +33,9 @@ pub struct ProduceArgs {
         help = "Provider-generated voices and ambience for review; custom voices are not used and wording/identity remain unverified"
     )]
     pub experimental_native_audio: bool,
+    /// One candidate using an approved fictional MP3 via a temporary host. See the dry-run disclosure.
+    #[arg(long, value_name="AUDIO_HOST", value_enum, conflicts_with_all=["skip_dialogue","experimental_native_audio","resume"])]
+    pub experimental_performance_reference: Option<AudioHost>,
     #[command(flatten)]
     pub spend: SpendArgs,
     #[arg(long)]
@@ -178,6 +187,10 @@ pub async fn produce(
     let mut options = ProduceOptions {
         generation_duration: args.generation_duration,
         experimental_native_audio: args.experimental_native_audio,
+        performance_reference: matches!(
+            args.experimental_performance_reference,
+            Some(AudioHost::Tmp0)
+        ),
         authorized_asset_hashes: None,
         authorized_plan_hash: None,
         parent_run_id: None,
@@ -261,4 +274,25 @@ pub async fn plan(project: &Project, id: &str, args: &PlanArgs, json_mode: bool)
         }
     }
     nimo_production::planner::plan(project, id, &options, &provider).await
+}
+
+pub async fn generate_audio(
+    p: &Project,
+    task: nimo_production::voices::Task,
+    spend: &SpendArgs,
+    dry_run: bool,
+    json_mode: bool,
+) -> Result<Value> {
+    use nimo_production::voices;
+    let provider = nimo_provider::voices::ElevenLabs::from_env()?;
+    let quote = voices::quote(p, &task, &provider, spend.budget_usd)?;
+    if dry_run {
+        return Ok(
+            serde_json::json!({"dry_run":true,"paid_jobs":0,"quote":quote,"account_checks":"deferred until live preflight"}),
+        );
+    }
+    let approved = confirm(spend, json_mode, &serde_json::to_value(&quote)?)?;
+    Ok(voices::generate(p, &quote, approved, None, &provider)
+        .await?
+        .summary())
 }

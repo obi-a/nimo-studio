@@ -1,5 +1,8 @@
 # Nimo live production implementation plan
 
+**Voice workflow update.** [Decision 0004](architecture-decisions/0004-headless-voices.md) supersedes the external-only scope in this historical plan. [Headless casting](voices.md) adds design auditions, direct synthesis and scene-level performance review. Live acceptance remains pending.
+
+
 Status: implementation in progress; local CLI increments and manual inline-video download/billing checks are verified. Creative acceptance and complete-scene delivery remain pending. The authorized native-audio scene attempt stopped with two completed shots and two uncertain submissions; see [implementation status](IMPLEMENTATION_STATUS.md).
 
 ## Progress as of 2026-11-24

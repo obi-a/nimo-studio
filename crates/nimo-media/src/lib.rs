@@ -1,4 +1,5 @@
 //! Deterministic, shell-free FFmpeg review assembly.
+pub mod listening;
 pub mod spatial;
 use nimo_core::{
     Error, Project, Result,
@@ -1033,7 +1034,7 @@ pub fn doctor(engine: &Ffmpeg) -> Value {
                 .any(|line| line.split_whitespace().nth(1) == Some(name))
         })
     };
-    json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"ffmpeg":available,"encoders_advertised":{"libx264":has("libx264"),"aac":has("aac")},"openrouter_credentials_present":std::env::var_os("OPENROUTER_API_KEY").is_some(),"video_zdr_eligible":false,"notice":"OpenRouter asynchronous video is not zero-data-retention eligible. No files or private content are uploaded by doctor.","ffmpeg_hint":"Install FFmpeg and ffprobe on PATH, or set NIMO_FFMPEG and NIMO_FFPROBE"})
+    json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"ffmpeg":available,"encoders_advertised":{"libx264":has("libx264"),"aac":has("aac")},"elevenlabs_credentials_present":std::env::var_os("ELEVENLABS_API_KEY").is_some(),"elevenlabs_pricing_configured":std::env::var_os("NIMO_ELEVENLABS_PRICING").is_some(),"openrouter_credentials_present":std::env::var_os("OPENROUTER_API_KEY").is_some(),"video_zdr_eligible":false,"notice":"OpenRouter asynchronous video is not zero-data-retention eligible. No files or private content are uploaded by doctor.","ffmpeg_hint":"Install FFmpeg and ffprobe on PATH, or set NIMO_FFMPEG and NIMO_FFPROBE"})
 }
 
 #[cfg(test)]

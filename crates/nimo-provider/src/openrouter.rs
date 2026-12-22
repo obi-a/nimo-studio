@@ -223,7 +223,7 @@ fn only_video_submission_extends_the_request_deadline() {
     assert_eq!(deadline(Method::POST, &["images"]), 120);
 }
 
-async fn bounded(mut response: Response, max: usize) -> Result<Vec<u8>> {
+pub(crate) async fn bounded(mut response: Response, max: usize) -> Result<Vec<u8>> {
     if response.content_length().is_some_and(|n| n > max as u64) {
         return Err(Error::new(
             5,
@@ -614,7 +614,24 @@ impl ModelProvider for OpenRouter {
                 ));
             }
         }
-        let body = serde_json::to_value(request)?;
+        let mut body = serde_json::to_value(request)?;
+        if let Some(reference) = &request.performance_reference {
+            if request.model != "alibaba/wan-3.0"
+                || !request.generate_audio
+                || !request.frame_images.is_empty()
+                || !(1..=10).contains(&request.input_references.len())
+            {
+                return Err(Error::new(
+                    4,
+                    "UNSUPPORTED_VIDEO_INPUT",
+                    "A performance review requires Wan 3.0 image references and audio output",
+                ));
+            }
+            body["input_references"]
+                .as_array_mut()
+                .expect("nonempty reference list")
+                .push(reference.part());
+        }
         if serde_json::to_vec(&body)?.len() > crate::video::MAX_VIDEO_REQUEST_BYTES {
             return Err(Error::new(
                 4,
