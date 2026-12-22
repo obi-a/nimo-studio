@@ -832,7 +832,15 @@ fn resolve_shot_inner(
                                     ));
                                 }
                             }
-                            Ok(None) => recorded = false,
+                            Ok(None) => {
+                                recorded = false;
+                                if v.extra
+                                    .get("synthesis_backend")
+                                    .is_some_and(|b| b == "elevenlabs")
+                                {
+                                    result.blockers.push(block(&m.id,Some(&speaker),None,"PERFORMANCE_APPROVAL_REQUIRED","Generate and approve the scripted performance before video production"));
+                                }
+                            }
                             Err(error) => {
                                 recorded = false;
                                 result.blockers.push(block(

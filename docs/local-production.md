@@ -1,6 +1,6 @@
 # Local production workflow
 
-These commands operate on a separate film project. Pass `--project /path/to/film` before each command or run from inside that project. Voice authoring happens outside Nimo, with any provider or a real recording. No command below designs a voice from a prompt.
+These commands operate on a separate film project. Pass `--project /path/to/film` before each command or run from inside that project. Use [headless casting and performance review](voices.md) to generate original voices in Nimo. The import workflow below also accepts externally prepared voices and recordings.
 
 ## Retain media locally
 

@@ -1,4 +1,4 @@
-//! Local, versioned import and explicit director approval of externally prepared voices.
+//! Local, versioned import and explicit director approval of imported voices and original design auditions.
 use crate::{Actor, Voice, approval, rights_ok};
 use nimo_core::{
     Error, Project, Result,
@@ -57,9 +57,19 @@ fn validate_record(voice: &Voice, character: &str, id: &str) -> Result<()> {
 }
 
 pub fn import(project: &Project, character: &str, options: ImportOptions<'_>) -> Result<Voice> {
+    register(project, character, options, None)
+}
+
+pub fn register(
+    project: &Project,
+    character: &str,
+    options: ImportOptions<'_>,
+    design: Option<Value>,
+) -> Result<Voice> {
     project.ensure_valid()?;
     let base = directory(project, character)?;
-    if (options.file.is_none() && options.voice_id.is_none())
+    if (design.is_some() && (options.file.is_none() || options.voice_id.is_some()))
+        || (options.file.is_none() && options.voice_id.is_none())
         || !valid_slug(options.provider)
         || options.voice_id.is_some_and(|id| id.trim().is_empty())
         || options.model.is_some_and(|id| id.trim().is_empty())
@@ -108,6 +118,25 @@ pub fn import(project: &Project, character: &str, options: ImportOptions<'_>) ->
         &project.root,
         format!(".nimo/state/voice-{character}.lock"),
     )?)?;
+    if let Some(info) = &design
+        && let Some(existing) = records(project, Some(character), false)?
+            .into_iter()
+            .find(|v| v.extra.get("design") == Some(info))
+    {
+        verify(project, &existing)?;
+        if recording
+            .as_ref()
+            .is_none_or(|r| existing.extra["sample"]["sha256"] != r.0)
+            || existing.fixture != options.fixture
+        {
+            return Err(Error::new(
+                4,
+                "VOICE_REFERENCE_CHANGED",
+                "Previously registered audition differs",
+            ));
+        }
+        return Ok(existing);
+    }
     let candidates = safe_join(&project.root, base.join("candidates"))?;
     let mut version = 1;
     if candidates.is_dir() {
@@ -158,9 +187,18 @@ pub fn import(project: &Project, character: &str, options: ImportOptions<'_>) ->
     voice
         .extra
         .insert("source".into(), json!("externally-prepared"));
-    voice
-        .extra
-        .insert("synthesis_backend".into(), json!("openrouter"));
+    voice.extra.insert(
+        "synthesis_backend".into(),
+        json!(if options.provider == "elevenlabs" {
+            "elevenlabs"
+        } else {
+            "openrouter"
+        }),
+    );
+    if let Some(info) = design {
+        voice.extra.insert("source".into(), json!("voice-design"));
+        voice.extra.insert("design".into(), info);
+    }
     if let Some(transcript) = options.transcript {
         voice
             .extra
@@ -183,7 +221,7 @@ pub fn import(project: &Project, character: &str, options: ImportOptions<'_>) ->
         voice
             .extra
             .insert("audio".into(), serde_json::to_value(probe)?);
-        if options.voice_id.is_some() {
+        if options.voice_id.is_some() || voice.extra.contains_key("design") {
             // A listening sample does not implicitly authorize cloning.
             voice
                 .extra
@@ -230,6 +268,14 @@ pub fn verify(project: &Project, voice: &Voice) -> Result<()> {
 }
 
 pub fn list(project: &Project, character: Option<&str>, pending: bool) -> Result<Vec<Voice>> {
+    // Retired auditions retain their version and receipt for inspection and
+    // recovery. Only the director's explicit status change retires a sample.
+    let mut voices = records(project, character, pending)?;
+    voices.retain(|v| v.status != "deprecated");
+    Ok(voices)
+}
+
+fn records(project: &Project, character: Option<&str>, pending: bool) -> Result<Vec<Voice>> {
     if let Some(character) = character {
         directory(project, character)?;
     }
@@ -304,7 +350,7 @@ pub fn find(project: &Project, asset: &str) -> Result<Voice> {
     if !valid_slug(asset) {
         return Err(Error::new(2, "INVALID_VOICE", "Invalid voice asset ID"));
     }
-    let mut found = list(project, None, false)?
+    let mut found = records(project, None, false)?
         .into_iter()
         .filter(|v| v.extra["asset_id"] == asset);
     let voice = found
@@ -317,6 +363,17 @@ pub fn find(project: &Project, asset: &str) -> Result<Voice> {
 }
 
 pub fn approve(project: &Project, asset: &str, actor: Actor, confirmed: bool) -> Result<Voice> {
+    approve_saved(project, asset, actor, confirmed, None)
+}
+
+/// A preview handle is never an active identity. Only the confirmed save receipt supplies it.
+pub fn approve_saved(
+    project: &Project,
+    asset: &str,
+    actor: Actor,
+    confirmed: bool,
+    saved: Option<(&str, &str)>,
+) -> Result<Voice> {
     approval(actor, confirmed)?;
     let first = find(project, asset)?;
     let character = &first.character_id;
@@ -329,6 +386,29 @@ pub fn approve(project: &Project, asset: &str, actor: Actor, confirmed: bool) ->
     if voice.status == "approved" {
         select(project, &voice)?;
         return Ok(voice);
+    }
+    if voice.extra.contains_key("design") {
+        let (id, digest) = saved.ok_or_else(|| {
+            Error::new(
+                4,
+                "VOICE_SAVE_REQUIRED",
+                "Save the selected audition with its provider first",
+            )
+        })?;
+        if id.is_empty()
+            || digest != hash_bytes(&serde_json::to_vec(&voice)?)
+            || voice.voice.is_some()
+            || voice.reference.is_some()
+        {
+            return Err(Error::new(
+                4,
+                "VOICE_CHANGED",
+                "Audition changed during approval",
+            ));
+        }
+        voice.voice = Some(id.into());
+    } else if saved.is_some() {
+        return Err(Error::new(4, "VOICE_CHANGED", "Missing audition record"));
     }
     if voice.status != "candidate"
         || !rights_ok(&voice.rights)

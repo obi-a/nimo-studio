@@ -1129,6 +1129,7 @@ dependencies = [
 name = "nimo-cli"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "clap",
  "clap_complete",
@@ -1143,6 +1144,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]

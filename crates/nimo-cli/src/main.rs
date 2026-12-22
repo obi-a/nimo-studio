@@ -1,5 +1,6 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use nimo_core::{Error, Project, Result};
+use nimo_production::voices;
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::ExitCode};
 mod director;
@@ -64,7 +65,7 @@ enum Commands {
     Refs(RefsCommand),
     #[command(subcommand)]
     Voice(VoiceCommand),
-    /// Import and review exact dialogue prepared outside Nimo.
+    /// Generate, import, audition and approve scripted performances.
     #[command(subcommand)]
     Performance(PerformanceCommand),
     Doctor,
@@ -310,6 +311,36 @@ enum RefsCommand {
 }
 #[derive(Debug, Subcommand)]
 enum PerformanceCommand {
+    /// Generate candidate readings with approved character voices.
+    Generate {
+        scene_id: String,
+        #[arg(long)]
+        shot: Option<String>,
+        #[arg(long, requires = "shot")]
+        turn: Option<usize>,
+        #[arg(long, default_value_t = 3)]
+        variants: u32,
+        #[command(flatten)]
+        spend: workflow::SpendArgs,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Render a provisional dialogue WAV. Override any turn by its performance ID.
+    Preview {
+        scene_id: String,
+        #[arg(long = "select")]
+        selections: Vec<String>,
+        #[arg(long)]
+        variant: Option<u32>,
+    },
+    /// Confirm review of all words, voices, timing and performances in a specific preview.
+    ApproveScene {
+        scene_id: String,
+        #[arg(long)]
+        preview: String,
+        #[arg(long)]
+        confirm: bool,
+    },
     Import {
         shot_id: String,
         file: PathBuf,
@@ -335,6 +366,30 @@ enum PerformanceCommand {
 }
 #[derive(Debug, Subcommand)]
 enum VoiceCommand {
+    /// Design original voice auditions with ElevenLabs.
+    Generate {
+        character_id: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long,default_value=voices::PASSAGE)]
+        passage: String,
+        #[command(flatten)]
+        spend: workflow::SpendArgs,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Assemble local listening samples into a WAV with a numbered timeline.
+    Audition {
+        character_id: String,
+        #[arg(long = "select")]
+        selections: Vec<String>,
+    },
+    /// Show casting and dialogue jobs, reservations and candidate IDs.
+    Runs,
+    /// Finish registering received audio locally without repurchasing it.
+    Recover {
+        run_id: String,
+    },
     Import {
         character_id: String,
         file: Option<PathBuf>,
@@ -356,6 +411,7 @@ enum VoiceCommand {
     Inspect {
         asset_id: String,
     },
+    /// Confirm assignment. Saving a new audition creates a voice in the provider library and uses one slot.
     Approve {
         asset_id: String,
         #[arg(long)]
@@ -666,6 +722,44 @@ async fn execute(cli: &Cli) -> Result<Value> {
         Some(Commands::Performance(command)) => {
             let p = open(cli)?;
             match command {
+                PerformanceCommand::Generate {
+                    scene_id,
+                    shot,
+                    turn,
+                    variants,
+                    spend,
+                    dry_run,
+                } => {
+                    workflow::generate_audio(
+                        &p,
+                        voices::Task::Perform {
+                            scene: scene_id.clone(),
+                            shot: shot.clone(),
+                            turn: *turn,
+                            variants: *variants,
+                        },
+                        spend,
+                        *dry_run,
+                        cli.json,
+                    )
+                    .await
+                }
+                PerformanceCommand::Preview {
+                    scene_id,
+                    selections,
+                    variant,
+                } => voices::preview(&p, scene_id, selections, *variant),
+                PerformanceCommand::ApproveScene {
+                    scene_id,
+                    preview,
+                    confirm,
+                } => voices::approve_scene(
+                    &p,
+                    scene_id,
+                    preview,
+                    nimo_assets::Actor::Director,
+                    *confirm,
+                ),
                 PerformanceCommand::Import {
                     shot_id,
                     file,
@@ -697,6 +791,37 @@ async fn execute(cli: &Cli) -> Result<Value> {
         Some(Commands::Voice(command)) => {
             let p = open(cli)?;
             match command {
+                VoiceCommand::Generate {
+                    character_id,
+                    prompt,
+                    passage,
+                    spend,
+                    dry_run,
+                } => {
+                    workflow::generate_audio(
+                        &p,
+                        voices::Task::Cast {
+                            character: character_id.clone(),
+                            prompt: prompt.clone(),
+                            passage: passage.clone(),
+                        },
+                        spend,
+                        *dry_run,
+                        cli.json,
+                    )
+                    .await
+                }
+                VoiceCommand::Audition {
+                    character_id,
+                    selections,
+                } => voices::audition(&p, character_id, selections),
+                VoiceCommand::Runs => Ok(json!(
+                    voices::runs(&p)?
+                        .iter()
+                        .map(voices::Run::summary)
+                        .collect::<Vec<_>>()
+                )),
+                VoiceCommand::Recover { run_id } => voices::recover(&p, run_id),
                 VoiceCommand::Import {
                     character_id,
                     file,
@@ -731,12 +856,25 @@ async fn execute(cli: &Cli) -> Result<Value> {
                     )
                 }
                 VoiceCommand::Approve { asset_id, confirm } => {
-                    Ok(serde_json::to_value(nimo_assets::voices::approve(
-                        &p,
-                        asset_id,
-                        nimo_assets::Actor::Director,
-                        *confirm,
-                    )?)?)
+                    let v = nimo_assets::voices::find(&p, asset_id)?;
+                    let approved = if v.status == "candidate" && v.extra.contains_key("design") {
+                        voices::approve_voice(
+                            &p,
+                            asset_id,
+                            nimo_assets::Actor::Director,
+                            *confirm,
+                            &nimo_provider::voices::ElevenLabs::from_env()?,
+                        )
+                        .await?
+                    } else {
+                        nimo_assets::voices::approve(
+                            &p,
+                            asset_id,
+                            nimo_assets::Actor::Director,
+                            *confirm,
+                        )?
+                    };
+                    Ok(serde_json::to_value(approved)?)
                 }
                 VoiceCommand::Show { character_id } => {
                     Ok(serde_json::to_value(nimo_assets::voice(&p, character_id)?)?)

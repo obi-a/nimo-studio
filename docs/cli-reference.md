@@ -11,8 +11,8 @@ Run `nimo --help` and `nimo <command> --help` for complete argument lists. Globa
 | `shot` | `list SCENE_ID`, `show SHOT_ID`, `generate SHOT_ID` |
 | `character`, `vehicle`, `location` | `list`, `show ID` |
 | `refs` | `import`, `generate`, `pending`, `inspect ASSET_ID`, `runs`, `recover RUN_ID`, `list`, `show SCENE_ID`, `validate SCENE_ID`, `approve ASSET_ID --confirm` |
-| `voice` | `import CHARACTER_ID [FILE]`, `list [CHARACTER_ID]`, `pending`, `inspect ASSET_ID`, `approve ASSET_ID --confirm`, `show`, legacy `set` |
-| `performance` | `import SHOT_ID FILE --turn N`, `list [SHOT_ID] [--pending]`, `inspect ASSET_ID`, `approve ASSET_ID --confirm` |
+| `voice` | [`generate`, `audition`, `runs`, `recover`](voices.md), `import CHARACTER_ID [FILE]`, `list [CHARACTER_ID]`, `pending`, `inspect ASSET_ID`, `approve ASSET_ID --confirm`, `show`, legacy `set` |
+| `performance` | [`generate`, `preview`, `approve-scene`](voices.md), `import SHOT_ID FILE --turn N`, `list [SHOT_ID] [--pending]`, `inspect ASSET_ID`, `approve ASSET_ID --confirm` |
 | `models` | `list --kind MODALITY [--refresh]`, cached `show MODEL_ID`, endpoint-bound `show MODEL_ID --kind MODALITY --refresh` |
 | `take` | `list SHOT_ID`, `review SHOT_ID TAKE_ID [findings] --confirm`, `reviews SHOT_ID TAKE_ID`, `select SHOT_ID TAKE_ID --confirm` |
 | `job` | `list`, `show`, `resume`, `cancel --confirm` |
@@ -24,6 +24,30 @@ Run `nimo --help` and `nimo <command> --help` for complete argument lists. Globa
 `--dry-run` performs no writes or paid calls. It uses local catalog caches, reports unknown estimates, and never refreshes models implicitly. Standalone `scene plan` takes `--budget-usd` and `--approve-spend` because planning inference may cost money.
 
 `scene produce --experimental-native-audio` explicitly selects provider-generated voices and ambience for an exploratory review. It defers custom voice setup while preserving approved visuals, canonical dialogue, privacy and spending gates. It does not approve custom voice assets. Native wording and identity require listening review; audio is retained on all shots, with no dialogue requested on silent-dialogue shots. This option conflicts with `--skip-dialogue`. Default production continues to require approved custom voices or recorded performances.
+
+For a single audio-guided close-up, preview the cost and data transfers with
+
+```sh
+nimo shot generate SHOT_ID --experimental-performance-reference tmp0.cc \
+  --video-model alibaba/wan-3.0 --max-attempts 1 --dry-run
+```
+
+This experimental mode requires one approved, original fictional Voice Design
+performance and approved still references. A live run requires separate consent
+to the spending cap and temporary hosting. It sends the scripted MP3 to
+[tmp0.cc](https://tmp0.cc/) with a one-hour expiry, checks the downloaded bytes
+against the approved digest and supplies a short-lived [HTTPS audio reference](https://openrouter.ai/docs/api_reference/videos#reference-urls)
+to OpenRouter and Alibaba. The host and link holders can read the recording.
+If the host explicitly reports that scanning is disabled, Nimo records a warning.
+It requires a locally decoded MP3, matching file identity and download limits,
+low risk, no conflicting file type or isolation flags, and a byte-for-byte match
+on download. Failed, unknown, or unfinished scans block submission.
+Nimo requests early deletion when the attempt ends. An interrupted process
+may leave the upload until expiry. A signed URL and deletion token stay in memory.
+
+The resulting candidate retains the model's own soundtrack. The existing take
+selection and scene render are unchanged. Check the line, actor identity, pacing
+and lip sync before selecting it. A model can reinterpret an audio reference.
 
 `--dry-run` and `--resume` cannot be combined: the CLI and production service reject the combination with exit 2 before recovery, provider polling, or filesystem writes.
 
