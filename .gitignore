@@ -1,5 +1,6 @@
 /target/
 /.local-tools/
+/nimo-filmmaker/
 /the-hidden-city/
 .env
 .env.*

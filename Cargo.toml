@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/nimo-cli", "crates/nimo-core", "crates/nimo-assets", "crates/nimo-media", "crates/nimo-provider", "crates/nimo-production", "crates/nimo-agent"]
+members = ["crates/nimo-cli", "crates/nimo-core", "crates/nimo-assets", "crates/nimo-media", "crates/nimo-provider", "crates/nimo-production", "crates/nimo-agent", "crates/nimo-editor"]
 resolver = "2"
 
 [workspace.package]
@@ -15,6 +15,7 @@ nimo-media = { path = "crates/nimo-media" }
 nimo-provider = { path = "crates/nimo-provider" }
 nimo-production = { path = "crates/nimo-production" }
 nimo-agent = { path = "crates/nimo-agent" }
+nimo-editor = { path = "crates/nimo-editor" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = "2.1"

@@ -2,6 +2,8 @@
 
 OpenRouter is accessed through typed provider-neutral Rust interfaces. Automated tests use loopback HTTP servers with `test-key` or an in-process fixture provider; no live credentials are read by tests.
 
+Supply `OPENROUTER_API_KEY` in the shell environment or an explicitly selected [credential file](credentials.md). Use `nimo auth env-file set PATH` to remember a file in user settings, or `--env-file PATH` for one invocation. Shell variables win. Nimo does not discover `.env` files automatically. `nimo auth status` shows credential availability and sources locally without revealing keys or checking them remotely.
+
 The API contract was checked against official documentation on 2026-11-15; this is documentation and mock verification, not live-provider verification. Sources: [image API](https://openrouter.ai/docs/guides/overview/multimodal/image-generation), [video guide](https://openrouter.ai/docs/guides/overview/multimodal/video-generation), [video reference inputs](https://openrouter.ai/docs/cookbook/video-generation/reference-to-video), and [speech guide](https://openrouter.ai/docs/guides/overview/multimodal/tts). Older `create-videos` and `list-videos-models` documentation URLs in the original specification have moved to `submit-a-video-generation-request` and `list-all-video-generation-models`.
 
 - Video uses POST `/videos`, GET `/videos/{id}`, and GET `/videos/{id}/content?index=0`. Acceptance is not completion. An ambiguous POST is never retried automatically.

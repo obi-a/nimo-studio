@@ -1,12 +1,16 @@
 # CLI reference
 
-Run `nimo --help` and `nimo <command> --help` for complete argument lists. Global `--project`, `--json`, `--quiet`, `--verbose`, and `--yes` are accepted after subcommands as well as at the root.
+Run `nimo --help` and `nimo <command> --help` for complete argument lists. Global `--project`, `--env-file PATH`, `--json`, `--quiet`, `--verbose`, and `--yes` are accepted after subcommands as well as at the root.
 
 | Command group | Operations |
 | --- | --- |
 | `new` | Embedded `empty` or `demo` scaffold, optional Git initialization, read-only dry-run |
 | `project` | `validate [--strict]`, `info`, `migrate [--from studio-0.1] [--apply]` |
 | `config` | `show --effective`, `set KEY VALUE --scope user|project` |
+| `auth` | [`status`, `env-file set PATH`, `env-file unset`](credentials.md); local credential-source inspection and a user-scoped remembered path |
+| `media` | [`inspect SOURCE`, `frames`, `contact-sheet`, `waveform`, `audio`; sound `import` and director `approve`](editorial.md) |
+| `edit` | [`init SCENE_ID`, `show PLAN`, `validate PLAN`, `render PLAN`, `versions SCENE_ID`, `compare SCENE_ID --from N --to N`](editorial.md) |
+| `film` | [`validate PLAN`, `render PLAN`](editorial.md) for ordered immutable scene edits |
 | `scene` | `list`, `show`, `new`, `plan`, `preflight`, `produce`, `render`, [`spatial SCENE_ID [--shot SHOT_ID] [--check]`](project-format-v0.1.md#spatial-continuity) |
 | `shot` | `list SCENE_ID`, `show SHOT_ID`, `generate SHOT_ID` |
 | `character`, `vehicle`, `location` | `list`, `show ID` |
@@ -22,6 +26,8 @@ Run `nimo --help` and `nimo <command> --help` for complete argument lists. Globa
 | `doctor`, `status`, `completions` | Environment readiness, project state, shell completion generation |
 
 `--dry-run` performs no writes or paid calls. It uses local catalog caches, reports unknown estimates, and never refreshes models implicitly. Standalone `scene plan` takes `--budget-usd` and `--approve-spend` because planning inference may cost money.
+
+`--env-file PATH` selects a credential-only file for one invocation; otherwise the remembered user path is used. Existing environment variables win. Nimo never searches for `.env` files automatically. Relative explicit paths use the invocation directory, including with `--project`. `auth status` and `doctor` report availability and sources without keys or network requests. Credential setup never grants spending or asset approval. See [credentials](credentials.md) for supported variables, file syntax, and recovery.
 
 `scene produce --experimental-native-audio` explicitly selects provider-generated voices and ambience for an exploratory review. It defers custom voice setup while preserving approved visuals, canonical dialogue, privacy and spending gates. It does not approve custom voice assets. Native wording and identity require listening review; audio is retained on all shots, with no dialogue requested on silent-dialogue shots. This option conflicts with `--skip-dialogue`. Default production continues to require approved custom voices or recorded performances.
 

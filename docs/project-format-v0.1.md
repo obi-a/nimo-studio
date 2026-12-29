@@ -1,5 +1,7 @@
 # Project format: nimo-project/0.1
 
+Native editorial plans use the additive [`nimo-edit/0.1` and `nimo-film/0.1` formats](editorial.md). They preserve source takes and publish separate provisional review versions. Existing project, selection and render formats retain their meanings.
+
 `nimo.toml` marks a film project. The software repository and film repositories are independent. Projects work without Git; cloning metadata does not transfer ignored movie bytes.
 
 The initial format and command contracts are specified in `NIMO_STUDIO_V0.1_IMPLEMENTATION_PLAN.md`. Newer or unknown schema identifiers are rejected. `studio.toml` is legacy migration input, never an interchangeable marker.

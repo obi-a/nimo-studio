@@ -77,7 +77,7 @@ fn audio_format(path: &Path) -> Result<&'static str> {
         ))
     }
 }
-fn run(command: &mut Command) -> Result<Vec<u8>> {
+pub fn run(command: &mut Command) -> Result<Vec<u8>> {
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     let mut child = command
@@ -471,14 +471,7 @@ pub fn render(
             .map(|s| media::take(project, scene, &s.take_id))
             .transpose()?;
         if let Some(take) = &take {
-            let path = nimo_core::storage::resolve(project, &take.path)?;
-            if !path.is_file() || hash(&path)? != take.sha256 {
-                return Err(Error::new(
-                    8,
-                    "MEDIA_MISSING_OR_CHANGED",
-                    format!("Selected take {} is absent or changed", take.id),
-                ));
-            }
+            media::verify_source(project, &take.path, &take.sha256)?;
         } else {
             missing.push(shot.metadata.id.clone());
         }

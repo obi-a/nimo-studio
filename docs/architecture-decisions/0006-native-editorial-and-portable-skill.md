@@ -1,0 +1,12 @@
+# Native editorial operations and a portable filmmaking skill
+
+This increment extends the initial v0.1 scope to include local native editing and film assembly. The original exclusion of a native editor and full-film render describes the initial baseline. It does not prohibit this explicitly requested extension. A GUI editor and arbitrary shell execution inside the bounded director remain outside the change.
+
+- Add `nimo-editor` to the Rust workspace. Reuse local media tools and core storage, byte verification and approval records. CLI commands provide inspection, frame/audio extraction, structured edits, immutable publication and film assembly without provider calls.
+- The strict `nimo-edit/0.1` format separates source timestamps, output frames and 48 kHz audio samples. Rational frame rates preserve mixed-rate timing. Picture decisions can change independently of a complete protected performance. All canonical dialogue remains present exactly once and in order.
+- Use conservative native-speech handling, source snapshots and current human dialogue findings. A review may be provisional even when it renders successfully. The editor has no canon or spending approval capability.
+- Import additional sound as candidate assets with source rights and hashes. Only explicit director confirmation creates an immutable sound approval. This is necessary for reusable ambience, effects and authorized music without embedding unrestricted filenames in edit plans.
+- Publish movie, exact plan, timeline and manifest as one staged directory under a new version. Film rendering revalidates scene plans and source state. Existing source media, selections and review versions remain intact.
+- Develop the installable `nimo-filmmaker` skill in its own local Git repository, nested in this checkout and ignored by the parent. The generic skill contains original filmmaking instructions, sources and evaluation scenarios. Runtime media operations live in Nimo.
+- Install one standard skill package for Codex, Claude Code, OpenCode or an explicit destination. Do not depend on a named harness's tool IDs, subprocess agent, secondary model or proprietary connector. Report absent perception modalities and unverified host integrations honestly.
+- Automated checks use original, visibly marked fixture media and isolated settings. Creative comparisons and actual host sessions are distinct from format and installation checks. Hidden City's assets and proprietary story material remain outside public fixtures and the skill repository.

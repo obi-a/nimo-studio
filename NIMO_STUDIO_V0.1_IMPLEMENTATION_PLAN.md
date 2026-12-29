@@ -89,7 +89,7 @@ Target current stable Rust with `rust-toolchain.toml` pinning a reviewed stable 
 | Atomic file updates | temp-file + same-filesystem rename; lock run state with robust OS-compatible file locking |
 | Release engineering | `dist` (formerly cargo-dist), GitHub Actions |
 
-Prefer manually typed Rust `reqwest` clients for the few OpenRouter endpoints rather than relying on an unofficial SDK whose media coverage might lag. Define traits so a future direct Runway/Google/Kling adapter is possible. Use secure OS credential storage later; for v0.1 use environment variables (never write credentials into a project repository).
+Prefer manually typed Rust `reqwest` clients for the few OpenRouter endpoints rather than relying on an unofficial SDK whose media coverage might lag. Define traits so a future direct Runway/Google/Kling adapter is possible. Use secure OS credential storage later; for v0.1 use environment variables or explicitly selected private credential files (never write credentials into a project repository).
 
 ### Nimo software repo layout
 
@@ -397,6 +397,8 @@ nimo --help
 | `nimo demo render SCENE_ID` | `--output PATH` | Produce **clearly labeled synthetic test footage** through FFmpeg/test media only; zero external API charges. |
 
 **Not v0.1:** `nimo movie render` (full film), `nimo cloud sync`, native editor, GitHub automatic PR submission, remote multiuser collaboration. The names can be reserved, but help must not claim they're implemented.
+
+The requested [native editorial extension](docs/architecture-decisions/0006-native-editorial-and-portable-skill.md) supersedes the original native-editor and film-assembly exclusions with local `nimo media`, `nimo edit` and `nimo film` commands. The companion filmmaking skill is independently versioned and portable across agent harnesses. CLI help and capability reporting must reflect implemented and verified behavior.
 
 ### Exit codes
 
@@ -766,7 +768,9 @@ Scaffold templates ship **inside the Nimo application release** and declare a te
 
 ## 17. Config layering, security and rights
 
-Config precedence, highest first: CLI flags → environment variables → user settings → `nimo.toml` project preferences → built-in defaults. Store **secrets only in environment variables** for v0.1 (`OPENROUTER_API_KEY`), never inside `nimo.toml`, `AGENTS.md`, Git history, or log messages. Future OS keychain support can be added behind `SecretStore`.
+Config precedence, highest first: CLI flags → environment variables → user settings → `nimo.toml` project preferences → built-in defaults. Store **secrets only in environment variables or explicitly selected private credential files** for v0.1 (`OPENROUTER_API_KEY`), never inside `nimo.toml`, `AGENTS.md`, Git history, or log messages. Future OS keychain support can be added behind `SecretStore`.
+
+The [explicit credential-file update](docs/architecture-decisions/0005-explicit-credential-files.md) also permits private credential-only files outside film repositories. Select one with `--env-file PATH` or remember its absolute path in user settings with `nimo auth env-file set PATH`. Existing shell variables win; selected file values fill missing variables before the runtime starts. Never discover `.env` automatically or store its contents in ordinary configuration. The environment-based provider interface and all authorization gates remain in force.
 
 - Sanitize logs, provider errors, headers, redirects, signed staging URLs, and subprocess output before persistence.
 - Project assets and screenplay may be valuable unpublished IP. Before a remote model/upload is used, show provider and data egress notice, honor opted-out providers and model data-policy restrictions, and avoid sending unrelated files.
