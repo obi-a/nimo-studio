@@ -18,6 +18,8 @@ nimo edit init SC001 --json
 
 Doctor advertises `editorial.schemas`, `commands`, `operations` and the 48 kHz sample rate. FFmpeg/ffprobe availability and encoders are reported separately. Required filters and fonts must be available in the selected FFmpeg build. The commands respect `NIMO_FFMPEG`, `NIMO_FFPROBE` and configured local/mounted media roots.
 
+Timed titles require FFmpeg's [`drawtext` filter](https://ffmpeg.org/ffmpeg-filters.html#drawtext) with font fallback. On macOS, run `brew install ffmpeg-full` and put the [full build](https://formulae.brew.sh/formula/ffmpeg-full) first on `PATH`. In fish, run `fish_add_path (brew --prefix ffmpeg-full)/bin`.
+
 Inspection accepts registered take IDs or explicit project-relative media paths. Registered bytes must match their hashes. Rendered sources with manifests are hash-checked. An explicit unregistered file remains marked unapproved. Extraction creates a unique `.nimo/editorial-inspection/` directory with paths, provenance and the requested source window. Each window is at most 60 seconds and 600 frame samples. Contact sheets contain at most 100 frames. Images, waveforms and extracted audio need the host's actual perception tools to support creative claims.
 
 `edit init` starts from the existing selected takes and retains complete registered audio. It needs complete local coverage and a valid dialogue assignment. It writes a new draft and returns its actual path. It never replaces approved selections. Modify that draft or save another JSON draft through ordinary file tools.
