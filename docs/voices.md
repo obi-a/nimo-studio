@@ -4,7 +4,7 @@ Use the director agent or the CLI from a film project. The same services, local 
 
 ## Setup
 
-Install FFmpeg and ffprobe and supply `ELEVENLABS_API_KEY` in the environment. Direct voice commands use ElevenLabs alone. The director also needs the configured OpenRouter text model and key. Run `nimo doctor` to check local tools and environment variable presence. It makes no network requests.
+Install FFmpeg and ffprobe and supply `ELEVENLABS_API_KEY` in the environment or an explicitly selected [credential file](credentials.md). Direct voice commands use ElevenLabs alone. The director also needs the configured OpenRouter text model and key. Run `nimo doctor` to check local tools and credential sources, or `nimo auth status` for credentials alone. Both make no network requests.
 
 The adapter uses the [Voice Design API](https://elevenlabs.io/docs/api-reference/text-to-voice/design) with `eleven_ttv_v4`, [save voice](https://elevenlabs.io/docs/api-reference/text-to-voice/create), and [speech generation](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) with `eleven_v4`. Use a key with access to these operations and read access to the [subscription](https://elevenlabs.io/docs/api-reference/user/subscription/get), [models](https://elevenlabs.io/docs/api-reference/models/list) and chosen voices. Do not store credentials in a film. Nimo sends the approved voice ID and directed text for a reading, or the description and sample passage for a design. Saving sends the selected preview ID, asset name and description. No recordings are uploaded for cloning. The adapter blocks a provider exclusion for ElevenLabs, required zero retention or a data collection denial because it cannot verify those restrictions across all these operations.
 

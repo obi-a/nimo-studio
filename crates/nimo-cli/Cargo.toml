@@ -17,6 +17,7 @@ nimo-media.workspace = true
 nimo-provider.workspace = true
 nimo-production.workspace = true
 nimo-agent.workspace = true
+nimo-editor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true

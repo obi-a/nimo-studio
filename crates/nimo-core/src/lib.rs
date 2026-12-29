@@ -1,5 +1,6 @@
 //! Portable project format and deterministic filesystem primitives.
 pub mod config;
+pub mod credentials;
 pub mod error;
 pub mod fs;
 pub mod media;

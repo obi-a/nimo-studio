@@ -1136,6 +1136,7 @@ dependencies = [
  "nimo-agent",
  "nimo-assets",
  "nimo-core",
+ "nimo-editor",
  "nimo-media",
  "nimo-production",
  "nimo-provider",
@@ -1164,6 +1165,18 @@ dependencies = [
  "toml_edit",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "nimo-editor"
+version = "0.1.0"
+dependencies = [
+ "nimo-core",
+ "nimo-media",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

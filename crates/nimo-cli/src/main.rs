@@ -3,7 +3,9 @@ use nimo_core::{Error, Project, Result};
 use nimo_production::voices;
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::ExitCode};
+mod auth;
 mod director;
+mod editorial;
 mod workflow;
 
 #[derive(Debug, Parser)]
@@ -14,6 +16,9 @@ mod workflow;
     color = clap::ColorChoice::Never
 )]
 struct Cli {
+    /// Load supported credentials from this file; existing environment variables win.
+    #[arg(long, global = true, value_name = "PATH")]
+    env_file: Option<PathBuf>,
     #[arg(long, global = true)]
     project: Option<PathBuf>,
     #[arg(long, global = true)]
@@ -33,6 +38,15 @@ struct Cli {
 }
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Inspect local picture and sound, or register rights-cleared sound assets.
+    #[command(subcommand)]
+    Media(editorial::MediaCommand),
+    /// Create, validate and render non-destructive editorial plans.
+    #[command(subcommand)]
+    Edit(editorial::EditCommand),
+    /// Assemble immutable scene edits into a provisional film review.
+    #[command(subcommand)]
+    Film(editorial::FilmCommand),
     /// Create an independent film project without API calls.
     New {
         name: String,
@@ -51,6 +65,9 @@ enum Commands {
     Status,
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Manage credential-file settings and inspect credential sources locally.
+    #[command(subcommand)]
+    Auth(AuthCommand),
     #[command(subcommand)]
     Scene(SceneCommand),
     #[command(subcommand)]
@@ -112,6 +129,20 @@ enum ConfigCommand {
         #[arg(long,default_value="project",value_parser=["user","project"])]
         scope: String,
     },
+}
+#[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// Show credential availability and sources without keys or network requests.
+    Status,
+    #[command(subcommand)]
+    EnvFile(EnvFileCommand),
+}
+#[derive(Debug, Subcommand)]
+enum EnvFileCommand {
+    /// Validate a credential file and remember its absolute path in user settings.
+    Set { path: PathBuf },
+    /// Forget the remembered path without deleting or changing the credential file.
+    Unset,
 }
 #[derive(Debug, Subcommand)]
 enum InspectCommand {
@@ -487,8 +518,11 @@ fn scene_status(project: &Project, scene: &nimo_core::Scene) -> Result<Value> {
         json!({"id":scene.document.metadata.id,"status":scene.document.metadata.status,"shots":scene.shots.len(),"selected_takes":selections,"unselected_shots":scene.shots.iter().filter(|s|!selected.selections.contains_key(&s.metadata.id)).map(|s|&s.metadata.id).collect::<Vec<_>>(),"preflight":preflight,"render_manifests":renders}),
     )
 }
-async fn execute(cli: &Cli) -> Result<Value> {
+async fn execute(cli: &Cli, credentials: &Value) -> Result<Value> {
     match cli.command.as_ref() {
+        Some(Commands::Media(command)) => editorial::media(&open(cli)?, command),
+        Some(Commands::Edit(command)) => editorial::edit(&open(cli)?, command),
+        Some(Commands::Film(command)) => editorial::film(&open(cli)?, command),
         Some(Commands::Agent(args)) => director::agent(&open(cli)?, args, cli.json).await,
         Some(Commands::Costs(CostsCommand::Show { scene })) => {
             let p = open(cli)?;
@@ -575,6 +609,8 @@ async fn execute(cli: &Cli) -> Result<Value> {
         }
         Some(Commands::Doctor) => {
             let mut report = nimo_media::doctor(&nimo_media::Ffmpeg::default());
+            report["editorial"] = nimo_editor::capabilities();
+            report["credentials"] = credentials.clone();
             report["live_provider_verified"] = json!(false);
             report["cloud_storage_required"] = json!(false);
             if let Ok(project) = open(cli) {
@@ -933,6 +969,13 @@ async fn execute(cli: &Cli) -> Result<Value> {
             };
             nimo_core::config::effective(p.as_ref())
         }
+        Some(Commands::Auth(AuthCommand::Status)) => Ok(credentials.clone()),
+        Some(Commands::Auth(AuthCommand::EnvFile(EnvFileCommand::Set { path }))) => {
+            nimo_core::credentials::remember(path)
+        }
+        Some(Commands::Auth(AuthCommand::EnvFile(EnvFileCommand::Unset))) => {
+            nimo_core::credentials::forget()
+        }
         Some(Commands::Config(ConfigCommand::Set { key, value, scope })) => {
             let p = if scope == "project" {
                 Some(open(cli)?)
@@ -1238,8 +1281,7 @@ fn output(json_mode: bool, result: Result<Value>) -> ExitCode {
         }
     }
 }
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let json_mode = std::env::args_os().any(|arg| arg == "--json");
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -1258,7 +1300,51 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    output(cli.json, execute(&cli).await)
+    let manages_file = matches!(cli.command, Some(Commands::Auth(AuthCommand::EnvFile(_))));
+    if manages_file && cli.env_file.is_some() {
+        return output(
+            cli.json,
+            Err(Error::new(
+                2,
+                "CLI_USAGE",
+                "Use --env-file with an operation or auth status; auth env-file set takes its own path",
+            )),
+        );
+    }
+    // File management must remain usable when a remembered file has moved or is invalid.
+    let prepared = if manages_file || matches!(cli.command, Some(Commands::Completions { .. })) {
+        auth::Prepared {
+            exports: Default::default(),
+            status: json!({}),
+        }
+    } else {
+        match auth::prepare(cli.env_file.as_deref()) {
+            Ok(prepared) => prepared,
+            Err(error) => return output(cli.json, Err(error)),
+        }
+    };
+    for (key, value) in &prepared.exports {
+        // SAFETY: this synchronous main has not started Tokio or any other threads.
+        // All file parsing and validation has completed, and shell values were excluded.
+        unsafe { std::env::set_var(key, value) };
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            return output(
+                cli.json,
+                Err(Error::new(
+                    10,
+                    "RUNTIME_UNAVAILABLE",
+                    "Cannot start the async runtime",
+                )),
+            );
+        }
+    };
+    output(cli.json, runtime.block_on(execute(&cli, &prepared.status)))
 }
 
 #[cfg(test)]

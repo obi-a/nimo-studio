@@ -88,7 +88,7 @@ pub fn set(project: Option<&Project>, scope: &str, key: &str, value: &str) -> Re
         return Err(Error::new(
             2,
             "UNSAFE_CONFIG_KEY",
-            "Unknown key or secret; credentials belong only in environment variables",
+            "Unknown key or secret; use the environment or nimo auth env-file for credentials",
         ));
     }
     let path = match scope {

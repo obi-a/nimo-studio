@@ -8,6 +8,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
+/// Shared byte verification for ordinary scene assembly and editorial sources.
+pub fn verify_source(project: &Project, relative: &std::path::Path, expected: &str) -> Result<()> {
+    let path = crate::storage::resolve(project, relative)?;
+    if !path.is_file() || crate::fs::hash(&path)? != expected {
+        return Err(Error::new(
+            8,
+            "MEDIA_MISSING_OR_CHANGED",
+            "Registered media is absent or changed",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioTrack {
     pub path: PathBuf,

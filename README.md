@@ -31,6 +31,12 @@ nimo status
 
 The original demo produces visibly synthetic fixture clips and versioned, probeable `scenes/SC001-a-light-across-the-harbor/compiled/review-vNNN.mp4` files. Its candidate references intentionally block live canon production. A dry-run performs no writes, refreshes, or paid requests.
 
+## Native editing and filmmaking agents
+
+Inspect local footage and create a non-destructive edit with `nimo media`, `nimo edit` and `nimo film`. Native operations include precise cuts, independent dialogue/picture timing, reaction shots, reframing, basic color matching, sound mixing, transitions and timed text. Edits and film reviews publish new immutable versions. `nimo doctor --json` advertises the editorial capabilities. [Native editing workflow and plan formats](docs/editorial.md)
+
+The portable `nimo-filmmaker` skill is developed in a separate companion repository. It supplies filmmaking guidance from story development through finishing and uses Nimo's JSON CLI from Codex, Claude Code, OpenCode or another compatible harness. Generated-footage editing is a core focus. See that package's README for installation and evaluation.
+
 ## Spatial continuity
 
 Define a reusable set layout in `spatial.yaml` next to a project's `location.md`. Each camera view can pin approved references and describe where characters and landmarks belong. With a layout in place, `nimo scene spatial SCENE_ID` shows the resolved views. Add `--check` to compare visible landmarks in selected takes against a pinned reference using local FFmpeg. The check helps flag drift for director review. [Set layout format and examples](docs/project-format-v0.1.md#spatial-continuity)
@@ -41,7 +47,14 @@ Ask the director to generate original character auditions with `--allow-voice CH
 
 ## Paid production
 
-Set `OPENROUTER_API_KEY` in the environment. With direnv configured for your shell, put the key in the ignored `.env` file at the root of this checkout and run `direnv allow` there to load it into your shell.
+Set `OPENROUTER_API_KEY` in the environment, or keep it in a private credential file outside your film repository and select that file:
+
+```sh
+nimo auth env-file set ~/.config/nimo/credentials.env
+nimo auth status
+```
+
+For one invocation, use `nimo --env-file PATH doctor`. Existing shell variables win. Nimo never searches for `.env` files automatically; direnv can still load explicitly authorized files into your shell. [Credential-file setup, fish examples, and precedence](docs/credentials.md)
 
 Discover current models and approve rights-cleared references and any voices required for controlled dialogue. Nimo stores media locally by default and supports a configured mounted drive. Approved images can be sent inline to compatible image and video endpoints, with S3 available as an optional delivery route. Refresh the chosen video model's endpoint bounds before an offline quote. [Provider setup](docs/providers.md) · [Local production workflow](docs/local-production.md)
 
@@ -52,6 +65,8 @@ Manual OpenRouter runs verified inline image delivery, video download and decode
 ## Documentation and verification
 
 - [CLI reference](docs/cli-reference.md), [project format](docs/project-format-v0.1.md)
+- [Credentials and environment files](docs/credentials.md)
+- [Native editing, inspection and film assembly](docs/editorial.md)
 - [Director permissions](docs/agents-and-permissions.md), [costs and recovery](docs/costs-and-recovery.md)
 - [Troubleshooting](docs/troubleshooting.md), [release archives and platform checks](docs/release.md)
 - [Implementation status](docs/IMPLEMENTATION_STATUS.md), [original specification](NIMO_STUDIO_V0.1_IMPLEMENTATION_PLAN.md)
