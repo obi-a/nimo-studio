@@ -17,6 +17,12 @@ fn command(root: &Path) -> Command {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("NIMO_CONFIG_HOME", root.join("user-config"))
         .current_dir(root);
+    // Winsock needs SystemRoot to load its providers, even for loopback.
+    #[cfg(windows)]
+    command.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("Windows must define SystemRoot"),
+    );
     command
 }
 
@@ -47,7 +53,8 @@ fn explicit_file_is_process_local_literal_and_visible_to_doctor() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let sentinel = root.join("must-not-exist");
-    let key = format!("$(touch {})", sentinel.display());
+    // The child runs in root. Keep native path separators out of the quoted value.
+    let key = "$(echo fixture > must-not-exist)";
     let text = format!(
         "# TEST FIXTURE\nOPENROUTER_API_KEY=\"{key}\"\nELEVENLABS_API_KEY=dummy-eleven-secret\n"
     );
@@ -79,7 +86,7 @@ fn explicit_file_is_process_local_literal_and_visible_to_doctor() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(output.status.success());
-        assert!(!combined.contains(&key));
+        assert!(!combined.contains(key));
         assert!(!combined.contains("dummy-eleven-secret"));
     }
     let report = data(&run(root, &["--env-file", "credentials.env", "doctor"]));
